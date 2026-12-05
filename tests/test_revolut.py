@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import os
 import tempfile
 from datetime import datetime
@@ -12,7 +13,11 @@ from fpdf import FPDF
 from ofxstatement.exceptions import ParseError
 from ofxstatement.ui import UI
 
-from ofxstatement_revolut import is_internal_pocket_transfer
+from ofxstatement_revolut import (
+    is_internal_pocket_transfer,
+    normalize_bic,
+    sub_account_id,
+)
 from ofxstatement_revolut.csv_parser import (
     RevolutCSVFormatError,
     _parse_csv_amount,
@@ -317,7 +322,7 @@ class TestPDFParser:
 
             assert stmt.currency == "EUR"
             assert stmt.account_id == "DE89370400440532013000"
-            assert stmt.bank_id == "Revolut"
+            assert stmt.bank_id == "TESTDE2X"  # the printed BIC, 8-character form
             assert len(stmt.lines) == 3
 
             assert stmt.lines[0].amount == Decimal("-50.00")
@@ -500,7 +505,7 @@ class TestPDFParser:
         pdf.output(path)
 
         try:
-            plugin = RevolutPlugin(UI(), {"account": "Current"})
+            plugin = RevolutPlugin(UI(), {"account": "Current", "bank_id": "TESTDE2X"})
             parser = plugin.get_parser(path)
             stmt = parser.parse()
 
@@ -689,7 +694,7 @@ class TestPDFParser:
             ],
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), {"bank_id": "REVOGB21"}).get_parser(path).parse()
             assert stmt.currency == "GBP"
             assert stmt.account_id == "GB-042909-78370523"
             assert len(stmt.lines) == 2
@@ -775,7 +780,7 @@ class TestPDFParser:
         pdf.output(path)
 
         try:
-            plugin = RevolutPlugin(UI(), {"account": "Current"})
+            plugin = RevolutPlugin(UI(), {"account": "Current", "bank_id": "TESTDE2X"})
             parser = plugin.get_parser(path)
             assert isinstance(parser, RevolutPDFParser)
             stmt = parser.parse()
@@ -830,7 +835,7 @@ class TestPDFParser:
         os.close(fd)
         pdf.output(path)
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), {"bank_id": "TESTDE2X"}).get_parser(path).parse()
             assert len(stmt.lines) == 1
             assert stmt.lines[0].amount == Decimal("-50.00")
             assert stmt.lines[0].memo == "Transfer to John Smith"
@@ -918,7 +923,7 @@ class TestPDFParser:
         os.close(fd)
         pdf.output(path)
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), {"bank_id": "TESTDE2X"}).get_parser(path).parse()
             assert len(stmt.lines) == 1
             assert stmt.lines[0].memo is not None
             assert stmt.lines[0].memo.startswith("Real transaction")
@@ -1180,7 +1185,11 @@ class TestPDFParser:
         os.close(fd)
         pdf.output(path)
         try:
-            stmt = RevolutPlugin(UI(), {"account": "Current"}).get_parser(path).parse()
+            stmt = (
+                RevolutPlugin(UI(), {"account": "Current", "bank_id": "TESTDE2X"})
+                .get_parser(path)
+                .parse()
+            )
             assert stmt.currency == "EUR"
             assert stmt.account_id == "DE89370400440532013000"
             assert len(stmt.lines) == 1
@@ -1211,6 +1220,10 @@ class TestPDFParser:
             os.unlink(path)
 
 
+# A CSV export names neither account nor bank: the configuration supplies both.
+_CSV_IDENTITY = {"account_id": "TEST-ACCOUNT", "bank_id": "TESTDE2X"}
+
+
 class TestCSVParser:
     def test_csv_parse_logs_plugin_version_first(
         self, caplog: pytest.LogCaptureFixture
@@ -1234,7 +1247,7 @@ class TestCSVParser:
         )
         try:
             with caplog.at_level("INFO", logger="ofxstatement_revolut.csv_parser"):
-                RevolutPlugin(UI(), {}).get_parser(path).parse()
+                RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert caplog.records, "no log records captured"
             first = caplog.records[0]
             assert "ofxstatement-revolut version" in first.getMessage()
@@ -1283,12 +1296,14 @@ class TestCSVParser:
             ]
         )
         try:
-            plugin = RevolutPlugin(UI(), {"account": "Current"})
+            plugin = RevolutPlugin(UI(), {**_CSV_IDENTITY, "account": "Current"})
             parser = plugin.get_parser(path)
             stmt = parser.parse()
 
             assert stmt.currency == "EUR"
-            assert stmt.bank_id == "Revolut"
+            assert (
+                stmt.bank_id == "TESTDE2X"
+            )  # configured (a CSV carries no BIC), 8-character form
             assert len(stmt.lines) == 3
 
             assert stmt.lines[0].amount == Decimal("200.00")
@@ -1355,7 +1370,7 @@ class TestCSVParser:
             ]
         )
         try:
-            plugin = RevolutPlugin(UI(), {"account": "Deposit"})
+            plugin = RevolutPlugin(UI(), {**_CSV_IDENTITY, "account": "Deposit"})
             parser = plugin.get_parser(path)
             stmt = parser.parse()
 
@@ -1390,7 +1405,7 @@ class TestCSVParser:
             ]
         )
         try:
-            plugin = RevolutPlugin(UI(), {"account": "Current"})
+            plugin = RevolutPlugin(UI(), {**_CSV_IDENTITY, "account": "Current"})
             parser = plugin.get_parser(path)
             stmt = parser.parse()
 
@@ -1420,7 +1435,7 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 2
             parent, fee_line = stmt.lines
             # Parent carries the raw transaction amount, fee is separate
@@ -1479,8 +1494,10 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt_a = RevolutPlugin(UI(), {}).get_parser(no_fee_path).parse()
-            stmt_b = RevolutPlugin(UI(), {}).get_parser(with_fee_path).parse()
+            stmt_a = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(no_fee_path).parse()
+            stmt_b = (
+                RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(with_fee_path).parse()
+            )
             assert stmt_a.lines[0].id == stmt_b.lines[0].id
         finally:
             os.unlink(no_fee_path)
@@ -1528,7 +1545,7 @@ class TestCSVParser:
             ]
         )
         try:
-            plugin = RevolutPlugin(UI(), {"account": "Current"})
+            plugin = RevolutPlugin(UI(), {**_CSV_IDENTITY, "account": "Current"})
             parser = plugin.get_parser(path)
             stmt = parser.parse()
 
@@ -1556,7 +1573,7 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 1
             assert stmt.lines[0].payee == "Some merchant"
             assert stmt.lines[0].memo is None
@@ -1582,7 +1599,7 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 1
             sl = stmt.lines[0]
             assert sl.date is not None and sl.date.strftime("%Y-%m-%d") == "2025-04-12"
@@ -1624,7 +1641,7 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert stmt.currency == "GBP"
             assert len(stmt.lines) == 2
         finally:
@@ -1677,7 +1694,7 @@ class TestCSVParser:
         path = self._mixed_currency_csv()
         try:
             with pytest.raises(ParseError) as exc_info:
-                RevolutPlugin(UI(), {}).get_parser(path).parse()
+                RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             msg = str(exc_info.value)
             assert "multiple currencies" in msg
             assert "EUR=2" in msg
@@ -1690,7 +1707,11 @@ class TestCSVParser:
         """`currency` setting acts as an explicit filter on mixed-currency files."""
         path = self._mixed_currency_csv()
         try:
-            stmt = RevolutPlugin(UI(), {"currency": "USD"}).get_parser(path).parse()
+            stmt = (
+                RevolutPlugin(UI(), {**_CSV_IDENTITY, "currency": "USD"})
+                .get_parser(path)
+                .parse()
+            )
             assert stmt.currency == "USD"
             assert len(stmt.lines) == 1
             assert stmt.lines[0].payee == "Exchanged to USD"
@@ -1756,7 +1777,7 @@ class TestCSVParser:
         """Default behaviour preserves pocket-transfer rows (no surprise migration)."""
         path = self._mixed_main_and_pocket_csv()
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 4
             payees = [sl.payee for sl in stmt.lines]
             assert "To EUR Savings" in payees
@@ -1769,7 +1790,9 @@ class TestCSVParser:
         path = self._mixed_main_and_pocket_csv()
         try:
             stmt = (
-                RevolutPlugin(UI(), {"exclude_internal_pocket_transfers": "true"})
+                RevolutPlugin(
+                    UI(), {**_CSV_IDENTITY, "exclude_internal_pocket_transfers": "true"}
+                )
                 .get_parser(path)
                 .parse()
             )
@@ -1786,7 +1809,11 @@ class TestCSVParser:
         path = self._mixed_currency_csv()
         try:
             with caplog.at_level("WARNING", logger="ofxstatement_revolut.csv_parser"):
-                stmt = RevolutPlugin(UI(), {"currency": "GBP"}).get_parser(path).parse()
+                stmt = (
+                    RevolutPlugin(UI(), {**_CSV_IDENTITY, "currency": "GBP"})
+                    .get_parser(path)
+                    .parse()
+                )
             assert len(stmt.lines) == 0
             assert any(
                 "currency=GBP is not present" in record.getMessage()
@@ -1833,7 +1860,7 @@ class TestCSVParser:
                 ]
             )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert stmt.currency == "EUR"
             assert len(stmt.lines) == 1
             assert stmt.lines[0].amount == Decimal("-10.00")
@@ -1876,7 +1903,7 @@ class TestCSVParser:
                 ]
             )
         try:
-            parser = RevolutPlugin(UI(), {}).get_parser(path)
+            parser = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path)
             with pytest.raises(RevolutCSVFormatError, match="amount"):
                 parser.parse()
         finally:
@@ -1912,7 +1939,11 @@ class TestCSVParser:
             )
         try:
             # currency setting survives since the CSV has no Currency column
-            stmt = RevolutPlugin(UI(), {"currency": "EUR"}).get_parser(path).parse()
+            stmt = (
+                RevolutPlugin(UI(), {**_CSV_IDENTITY, "currency": "EUR"})
+                .get_parser(path)
+                .parse()
+            )
             assert stmt.currency == "EUR"
             assert len(stmt.lines) == 1
             assert stmt.lines[0].amount == Decimal("-10.00")
@@ -1950,7 +1981,7 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 2
             assert stmt.lines[0].date is not None
             assert stmt.lines[1].date is not None
@@ -2002,7 +2033,7 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 2
             assert {sl.payee for sl in stmt.lines} == {
                 "lowercase state",
@@ -2027,7 +2058,7 @@ class TestCSVParser:
                 b"Coffee,-10.00,0.00,EUR,COMPLETED,90.00\n"
             )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 1
             assert stmt.lines[0].amount == Decimal("-10.00")
             assert stmt.currency == "EUR"
@@ -2072,7 +2103,7 @@ class TestCSVParser:
             import logging as _logging
 
             with caplog.at_level(_logging.WARNING):
-                stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+                stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 0
             msg = caplog.text
             assert "Savings" in msg
@@ -2112,7 +2143,7 @@ class TestCSVParser:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 2
             assert stmt.lines[0].amount == Decimal("-1234.56")
             assert stmt.lines[1].amount == Decimal("2000.00")
@@ -2174,7 +2205,7 @@ class TestCSVParser:
                 ]
             )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse()
             assert len(stmt.lines) == 1
             assert stmt.lines[0].amount == Decimal("-3.50")
             assert stmt.currency == "EUR"
@@ -2182,7 +2213,7 @@ class TestCSVParser:
             os.unlink(path)
 
     def test_csv_file_auto_detection(self) -> None:
-        plugin = RevolutPlugin(UI(), {})
+        plugin = RevolutPlugin(UI(), _CSV_IDENTITY)
         csv_parser = plugin.get_parser("test.csv")
         pdf_parser = plugin.get_parser("test.pdf")
 
@@ -2363,3 +2394,571 @@ class TestStatementPeriod:
         )
         assert stmt.end_balance == Decimal("890.00")
         assert stmt.end_date == datetime(2025, 2, 3)
+
+
+# ── Account identity (#18, #19) ────────────────────────────────────────────────
+
+
+def _identity_pdf(iban: str | None = "DE89370400440532013000") -> str:
+    """Current, deposit and one shared owner's account in one statement."""
+    return _make_pdf(
+        transactions=[("Jan 5, 2025", "Coffee", "€5.00", None, "€995.00")],
+        iban=iban,  # type: ignore[arg-type]
+        deposit_transactions=[
+            ("Jan 1, 2025", "Net Interest Paid", None, "€0.05", "€100.05"),
+        ],
+        sub_accounts=[
+            (
+                "Alice",
+                "account",
+                [("Jan 3, 2025", "Transfer from Bob", None, "€10.00", "€60.00")],
+            ),
+        ],
+    )
+
+
+def _identity(settings: dict[str, str], iban: str | None = "DE89370400440532013000"):
+    path = _identity_pdf(iban)
+    try:
+        stmt = RevolutPlugin(UI(), settings).get_parser(path).parse()
+    finally:
+        os.unlink(path)
+    return stmt.bank_id, stmt.account_id
+
+
+def _parse_header_pdf(
+    header: list[str | tuple[float, str]],
+    currency: str = "EUR",
+    settings: dict[str, str] | None = None,
+    description: str = "Coffee",
+):
+    """Parse a one-line statement whose account details are *header*."""
+    symbol = {"EUR": "€", "USD": "$", "GBP": "£"}[currency]
+    pdf = FPDF()
+    pdf.add_font("dejavu", "", _FONT_PATH)
+    pdf.add_page()
+    pdf.set_font("dejavu", size=16)
+    pdf.text(140, 15, f"{currency} Statement")
+    pdf.set_font("dejavu", size=10)
+    y = 23
+    for entry in header:
+        # (x, text): a second column, on the line of the entry before it.
+        if isinstance(entry, tuple):
+            pdf.text(entry[0], y - 4, entry[1])
+            continue
+        pdf.text(10, y, entry)
+        y += 4
+    pdf.set_font("dejavu", size=12)
+    pdf.text(10, y + 6, "Account transactions from January 1, 2025 to January 31, 2025")
+    pdf.set_font("dejavu", size=10)
+    for x, label in (
+        (_X_DATE, "Date"),
+        (_X_DESC, "Description"),
+        (_X_MONEY_OUT, "Money out"),
+        (_X_MONEY_IN, "Money in"),
+        (_X_BALANCE, "Balance"),
+    ):
+        pdf.text(x, y + 14, label)
+    pdf.text(_X_DATE, y + 20, "Jan 5, 2025")
+    pdf.text(_X_DESC, y + 20, description)
+    pdf.text(_X_MONEY_OUT, y + 20, f"{symbol}5.00")
+    pdf.text(_X_BALANCE, y + 20, f"{symbol}995.00")
+    fd, path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    pdf.output(path)
+    try:
+        return RevolutPlugin(UI(), settings or {}).get_parser(path).parse()
+    finally:
+        os.unlink(path)
+
+
+class TestAccountIdentity:
+    def test_each_sub_account_has_its_own_identity(self) -> None:
+        ids = [
+            _identity({"account": acct})[1] for acct in ("Current", "Deposit", "Alice")
+        ]
+        assert ids[0] == "DE89370400440532013000"
+        assert len(set(ids)) == 3
+
+    def test_derived_ids_are_stable_and_fit_ofx(self) -> None:
+        # Pinned: a changed derivation would move every sub-account's
+        # statements to a new account.
+        assert _identity({"account": "Deposit"})[1] == "DE1DBE77E552BBA715"
+        assert (
+            sub_account_id("DE89370400440532013000", "deposit") == "DE1DBE77E552BBA715"
+        )
+        for acct in ("Deposit", "Alice", "alice"):
+            account_id = _identity({"account": acct})[1]
+            assert len(account_id) <= 22
+        assert _identity({"account": "Alice"}) == _identity({"account": "ALICE"})
+
+    def test_configured_account_id_wins(self) -> None:
+        assert (
+            _identity({"account": "Deposit", "account_id": "MY-DEPOSIT"})[1]
+            == "MY-DEPOSIT"
+        )
+
+    def test_bank_id_is_the_statement_bic(self) -> None:
+        assert _identity({})[0] == "TESTDE2X"
+
+    def test_configured_bank_id_wins(self) -> None:
+        # Used as written: a user can keep an importer's existing identity.
+        assert _identity({"bank_id": "Revolut"})[0] == "Revolut"
+
+    def test_bank_id_longer_than_ofx_allows_fails(self) -> None:
+        with pytest.raises(ParseError, match="longer than OFX"):
+            _identity({"bank_id": "REVOGB21ABC"})
+
+    def test_bic_in_a_transaction_is_not_the_bank(self) -> None:
+        # No BIC in the account details; a transaction named "BIC SERVICES".
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                ["IBAN DE89370400440532013000"], description="BIC SERVICES"
+            )
+
+    def test_uk_details_without_bic_take_the_sort_code(self) -> None:
+        # UK details identify the bank by the sort code.
+        path = _make_pdf(
+            [("Jan 5, 2025", "BIC SERVICES", "€5.00", None, "€995.00")],
+            iban=None,  # type: ignore[arg-type]
+            sort_code="040004",
+            account_number="12345678",
+            currency="GBP",
+        )
+        try:
+            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert stmt.bank_id == "040004"
+
+    @pytest.mark.parametrize("bic", ["REVOLT21", "REVOLT21XXX", "revolt21xxx"])
+    def test_equivalent_bics_give_one_bank_id(self, bic: str) -> None:
+        assert normalize_bic(bic) == "REVOLT21"
+
+    def test_labels_with_a_colon(self) -> None:
+        stmt = _parse_header_pdf(["IBAN: DE89370400440532013000", "BIC: REVOLT21XXX"])
+        assert (stmt.bank_id, stmt.account_id) == ("REVOLT21", "DE89370400440532013000")
+
+    def test_bic_in_a_pending_row_is_not_the_bank(self) -> None:
+        # A pending table above the first section heading, no BIC printed.
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                [
+                    "IBAN DE89370400440532013000",
+                    "Pending from January 30, 2025",
+                    "Jan 30, 2025 BIC SERVICES €5.00",
+                ]
+            )
+
+    def test_bic_inside_an_address_is_not_the_bank(self) -> None:
+        stmt = _parse_header_pdf(
+            ["12 BIC BUILDING", "IBAN DE89370400440532013000", "BIC REVOLT21"]
+        )
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_bic_beside_the_address_in_a_two_column_header(self) -> None:
+        # Address column at x=10, account details at x=110; the address line
+        # between IBAN and BIC contains "BIC BUILDING".
+        stmt = _parse_header_pdf(
+            [
+                "JANE DOE",
+                (110, "IBAN DE89370400440532013000"),
+                "12 BIC BUILDING",
+                (110, "BIC REVOLT21"),
+                "LONDON",
+            ]
+        )
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_address_bic_is_not_used_when_the_details_column_has_none(self) -> None:
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                ["JANE DOE", (110, "IBAN DE89370400440532013000"), "12 BIC BUILDING"]
+            )
+
+    def test_uk_labels_with_a_colon(self) -> None:
+        stmt = _parse_header_pdf(
+            ["Sort Code: 040004", "Account Number: 12345678", "BIC: REVOGB21"],
+            currency="GBP",
+        )
+        assert (stmt.bank_id, stmt.account_id) == ("040004", "GB-040004-12345678")
+
+    def test_no_details_field_means_no_bic_read(self) -> None:
+        # Without a verified IBAN/Sort Code field no BIC is guessed.
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(["12 BIC BUILDING"], settings={"account_id": "X1"})
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            ["IBAN:DE89370400440532013000", "BIC:REVOLT21"],
+            ["IBAN: DE89370400440532013000", "BIC:REVOLT21"],
+        ],
+    )
+    def test_value_attached_to_the_label(self, header: list[str]) -> None:
+        assert _parse_header_pdf(header).bank_id == "REVOLT21"  # type: ignore[arg-type]
+
+    def test_colon_as_a_separate_word(self) -> None:
+        stmt = _parse_header_pdf(["IBAN : DE89370400440532013000", "BIC : REVOLT21"])
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_gbp_uk_details_are_identified_by_the_sort_code(self) -> None:
+        """BANKID and ACCTID both come from the UK details, never the IBAN's."""
+        stmt = _parse_header_pdf(
+            [
+                (110, "Sort Code 040004"),
+                "JANE DOE",
+                (110, "Account Number 12345678"),
+                "LONDON",
+                "IBAN DE89370400440532013000",
+                "BIC REVOLT21",
+            ],
+            currency="GBP",
+        )
+        assert (stmt.bank_id, stmt.account_id) == ("040004", "GB-040004-12345678")
+
+    def test_blank_inline_bic_does_not_take_a_nearby_column(self) -> None:
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                [
+                    "JANE DOE",
+                    (110, "IBAN DE89370400440532013000"),
+                    "LONDON",
+                    (110, "BIC"),
+                    (130, "BUILDING"),
+                ]
+            )
+
+    def test_aligned_bic_after_a_wider_label(self) -> None:
+        # Values left-aligned in one column: "IBAN" leaves an inline gap
+        # (about 16pt), the narrower "BIC" a wider one (about 23pt).
+        stmt = _parse_header_pdf(
+            [
+                "JANE DOE",
+                (110, "IBAN"),
+                (124, "DE89370400440532013000"),
+                "LONDON",
+                (110, "BIC"),
+                (124, "REVOLT21"),
+            ]
+        )
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_blank_sort_code_does_not_take_the_next_line(self) -> None:
+        with pytest.raises(ParseError):
+            _parse_header_pdf(
+                ["Sort Code:", "123456 HIGH STREET", "Account Number: 12345678"],
+                currency="GBP",
+            )
+
+    def test_unreadable_uk_details_do_not_fall_back_to_the_iban(self) -> None:
+        header: list[str | tuple[float, str]] = [
+            "IBAN DE89370400440532013000",
+            "BIC REVOLT21",
+            "Sort Code: 04000A",
+            "Account Number: 12345678",
+        ]
+        with pytest.raises(ParseError, match="UK account details"):
+            _parse_header_pdf(header, currency="GBP")
+        stmt = _parse_header_pdf(
+            header,
+            currency="GBP",
+            settings={"account_id": "GB-UK-ACCOUNT", "bank_id": "040004"},
+        )
+        assert (stmt.bank_id, stmt.account_id) == ("040004", "GB-UK-ACCOUNT")
+
+    def test_wide_iban_anchor_takes_only_an_aligned_bic(self) -> None:
+        # An address word "IBAN" borrows an IBAN-shaped token from the next
+        # column; the inline "BUILDING" after "BIC" is not aligned with it.
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                [
+                    "IBAN",
+                    (35, "DE89370400440532013000"),
+                    "BIC BUILDING",
+                ]
+            )
+
+    @pytest.mark.parametrize("code", ["0400047", "040004A"])
+    def test_malformed_sort_code_is_not_truncated(self, code: str) -> None:
+        with pytest.raises(ParseError):
+            _parse_header_pdf(
+                [f"Sort Code: {code}", "Account Number: 12345678"], currency="GBP"
+            )
+
+    def test_joint_account_values_in_an_aligned_column(self) -> None:
+        """Joint-account headers print values in a column ~40pt from labels."""
+        stmt = _parse_header_pdf(
+            [
+                "JANE DOE",
+                (125, "Account"),
+                (146, "JANE DOE & JOHN DOE"),
+                "1 HIGH STREET",
+                (125, "IBAN"),
+                (146, "DE89370400440532013000"),
+                "BERLIN",
+                (125, "BIC"),
+                (146, "REVOLT21"),
+            ]
+        )
+        assert (stmt.bank_id, stmt.account_id) == ("REVOLT21", "DE89370400440532013000")
+
+    def test_bic_above_the_iban(self) -> None:
+        stmt = _parse_header_pdf(["BIC REVOLT21", "IBAN DE89370400440532013000"])
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_holder_named_iban_does_not_anchor(self) -> None:
+        stmt = _parse_header_pdf(
+            [
+                "Iban Garcia",
+                (110, "IBAN DE89370400440532013000"),
+                "12 Main Street",
+                (110, "BIC REVOLT21"),
+            ]
+        )
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_blank_bic_field_does_not_take_the_next_column(self) -> None:
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                [
+                    "JANE DOE",
+                    (110, "IBAN DE89370400440532013000"),
+                    "LONDON",
+                    (110, "BIC"),
+                    (160, "BUILDING"),
+                ]
+            )
+
+    @pytest.mark.parametrize(
+        "line", ["10 Markt 2000 Antwerpen", "1 January 2025 to 31 January 2025"]
+    )
+    def test_header_text_that_starts_like_a_date_does_not_end_the_header(
+        self, line: str
+    ) -> None:
+        stmt = _parse_header_pdf([line, "IBAN DE89370400440532013000", "BIC REVOLT21"])
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_lowercase_bic(self) -> None:
+        stmt = _parse_header_pdf(["IBAN DE89370400440532013000", "BIC revolt21xxx"])
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_configured_account_id_skips_the_printed_one(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG, logger="ofxstatement_revolut"):
+            stmt = _parse_header_pdf(
+                ["IBAN DE89370400440532013000", "BIC REVOLT21"],
+                settings={"account_id": "MY-ACCOUNT"},
+            )
+        assert stmt.account_id == "MY-ACCOUNT"
+        assert "DE89370400440532013000" not in caplog.text
+
+    def test_owners_told_apart_by_selection_get_different_ids(self) -> None:
+        # Selection lower-cases ("Maß" and "Mass" are different owners); the
+        # identity must not merge them, as casefold() would.
+        assert sub_account_id("DE89370400440532013000", "owner:maß") != sub_account_id(
+            "DE89370400440532013000", "owner:mass"
+        )
+
+    def test_no_iban_fails_without_configured_account_id(self) -> None:
+        with pytest.raises(ParseError, match="set account_id"):
+            _identity({"bank_id": "REVOLT21"}, iban=None)
+        assert (
+            _identity({"bank_id": "REVOLT21", "account_id": "X1"}, iban=None)[1] == "X1"
+        )
+
+    def test_no_bic_fails_without_configured_bank_id(self) -> None:
+        # The BIC line is printed with the IBAN; without an IBAN there is none.
+        with pytest.raises(ParseError, match="set bank_id"):
+            _identity({"account_id": "X1"}, iban=None)
+
+    @pytest.mark.parametrize(
+        "settings",
+        [{}, {"account_id": "X1"}, {"bank_id": "REVOLT21"}],
+    )
+    def test_csv_requires_configured_identity(self, settings: dict[str, str]) -> None:
+        path = _make_csv(
+            [
+                (
+                    "Card Payment",
+                    "Current",
+                    "2025-01-01 10:00:00",
+                    "2025-01-01 10:00:00",
+                    "Merchant",
+                    "-10.00",
+                    "0.00",
+                    "EUR",
+                    "COMPLETED",
+                    "90.00",
+                )
+            ]
+        )
+        try:
+            with pytest.raises(ParseError, match="carries no account identity"):
+                RevolutPlugin(UI(), settings).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+
+
+# ── Memo format is pinned (#22) ────────────────────────────────────────────────
+#
+# A change to how payee or memo are built changes what a consumer sees for an
+# already-imported line (and, through the memo, every FITID). If one of these
+# tests fails, the change is deliberate only with MEMO_FORMAT_VERSION bumped,
+# the README section updated and the expected values below replaced.
+
+
+def _make_detail_pdf() -> str:
+    """A PDF whose transaction has detail lines, one of them a foreign amount."""
+    pdf = FPDF()
+    pdf.add_font("dejavu", "", _FONT_PATH)
+    pdf.add_page()
+    pdf.set_font("dejavu", size=16)
+    pdf.text(140, 15, "EUR Statement")
+    pdf.set_font("dejavu", size=10)
+    pdf.text(10, 23, "IBAN DE89370400440532013000")
+    pdf.text(10, 27, "BIC TESTDE2XXXX")
+    pdf.set_font("dejavu", size=12)
+    pdf.text(10, 33, "Account transactions from January 1, 2025 to January 31, 2025")
+    pdf.set_font("dejavu", size=10)
+    y = 41.0
+    for x, label in (
+        (_X_DATE, "Date"),
+        (_X_DESC, "Description"),
+        (_X_MONEY_OUT, "Money out"),
+        (_X_MONEY_IN, "Money in"),
+        (_X_BALANCE, "Balance"),
+    ):
+        pdf.text(x, y, label)
+    y += 6
+    pdf.text(_X_DATE, y, "Jan 5, 2025")
+    pdf.text(_X_DESC, y, "Online Store")
+    pdf.text(_X_MONEY_OUT, y, "€29.90")
+    pdf.text(_X_BALANCE, y, "€970.10")
+    for detail in ("To: Example Shop GmbH, Berlin", "$32.50", "Card: 1234******5678"):
+        y += 5
+        pdf.text(_X_DESC, y, detail)
+    pdf.text(10, y + 8, "Report lost or stolen card")
+    fd, path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    pdf.output(path)
+    return path
+
+
+PDF_GOLDEN = [
+    (None, "Coffee Shop", "eaf88b6e2cd1a818"),
+    (None, "Salary", "b0a3534b3911d218"),
+    (
+        None,
+        "Online Store | To: Example Shop GmbH, Berlin | Card: 1234******5678",
+        "afe1bc3bf5f5413e",
+    ),
+]
+
+CSV_GOLDEN = [
+    ("Merchant", None, "b06dc4f69d374b7d"),
+    ("Revolut", "Fee for Merchant", "b06dc4f69d374b7d-fee"),
+    ("Premium plan fee", None, "cabbef91644a5f0d"),
+    ("Top-up by *1234", None, "3c19e9be37697095"),
+    ("", None, "b5c3a4914a86cfa5"),
+    ("Revolut", "Fee", "b5c3a4914a86cfa5-fee"),
+]
+
+
+class TestMemoFormat:
+    def test_memo_format_version(self) -> None:
+        from ofxstatement_revolut import MEMO_FORMAT_VERSION
+
+        assert MEMO_FORMAT_VERSION == 1
+
+    def test_pdf_memo_format_is_pinned(self) -> None:
+        paths = [
+            _make_pdf(
+                [
+                    ("Jan 5, 2025", "Coffee Shop", "€3.50", None, "€996.50"),
+                    ("Jan 8, 2025", "Salary", None, "€1,500.00", "€2,496.50"),
+                ]
+            ),
+            _make_detail_pdf(),
+        ]
+        try:
+            lines = [
+                sl
+                for path in paths
+                for sl in RevolutPlugin(UI(), {}).get_parser(path).parse().lines
+            ]
+        finally:
+            for path in paths:
+                os.unlink(path)
+        assert [(sl.payee, sl.memo, sl.id) for sl in lines] == PDF_GOLDEN
+
+    def test_csv_memo_format_is_pinned(self) -> None:
+        path = _make_csv(
+            [
+                (
+                    "Card Payment",
+                    "Current",
+                    "2025-01-01 10:00:00",
+                    "2025-01-02 11:00:00",
+                    "Merchant",
+                    "-10.00",
+                    "0.50",
+                    "EUR",
+                    "COMPLETED",
+                    "89.50",
+                ),
+                (
+                    "Fee",
+                    "Current",
+                    "2025-01-03 09:00:00",
+                    "2025-01-03 09:00:00",
+                    "Premium plan fee",
+                    "0.00",
+                    "7.99",
+                    "EUR",
+                    "COMPLETED",
+                    "81.51",
+                ),
+                (
+                    "Topup",
+                    "Current",
+                    "2025-01-04 09:00:00",
+                    "2025-01-04 09:00:00",
+                    "Top-up by *1234",
+                    "50",
+                    "0.00",
+                    "EUR",
+                    "COMPLETED",
+                    "131.51",
+                ),
+                (
+                    "Transfer",
+                    "Current",
+                    "2025-01-05 09:00:00",
+                    "2025-01-05 09:00:00",
+                    "",
+                    "-20.00",
+                    "1.00",
+                    "EUR",
+                    "COMPLETED",
+                    "110.51",
+                ),
+            ]
+        )
+        try:
+            lines = RevolutPlugin(UI(), _CSV_IDENTITY).get_parser(path).parse().lines
+        finally:
+            os.unlink(path)
+        assert [(sl.payee, sl.memo, sl.id) for sl in lines] == CSV_GOLDEN
+
+    def test_version_log_names_the_memo_format(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = _make_pdf([("Jan 5, 2025", "Coffee", "€5.00", None, "€995.00")])
+        try:
+            with caplog.at_level("INFO", logger="ofxstatement_revolut.pdf_parser"):
+                RevolutPlugin(UI(), {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert "(memo format 1)" in caplog.records[0].getMessage()

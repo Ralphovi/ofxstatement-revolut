@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `MEMO_FORMAT_VERSION` (currently 1): the payee/memo format is documented
+  in the README, logged with the plugin version, and pinned by golden tests,
+  so a change to it is always a deliberate, versioned one.
+
+### Changed
+- **Every statement has its own account identity.** `BANKID` is the BIC
+  printed on the PDF (or the new `bank_id` setting) instead of the literal
+  `Revolut`; for a GBP statement identified by its UK details, the sort
+  code. Without a configured `account_id`, the main account is
+  identified by its IBAN and every other sub-account (`Deposit`, a shared
+  owner) by a short ID derived from it, so sub-accounts no longer share one
+  identity. A statement whose identity cannot be established — no IBAN, no
+  BIC, or a CSV export without `account_id` and `bank_id` configured — now
+  fails the conversion instead of writing an empty `ACCTID`.
+
 ### Fixed
 - **PDF statement period from the section heading.** `DTSTART`/`DTEND` are
   the period printed in the selected account's section heading instead of

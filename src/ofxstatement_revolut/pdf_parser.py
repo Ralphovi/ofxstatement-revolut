@@ -22,10 +22,18 @@ from datetime import datetime
 from decimal import Decimal
 
 import pdfplumber
+from ofxstatement.exceptions import ParseError
 from ofxstatement.parser import AbstractStatementParser
 from ofxstatement.statement import Statement, StatementLine
 
-from ofxstatement_revolut import is_internal_pocket_transfer, plugin_version
+from ofxstatement_revolut import (
+    MEMO_FORMAT_VERSION,
+    check_bank_id,
+    is_internal_pocket_transfer,
+    normalize_bic,
+    plugin_version,
+    sub_account_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -317,7 +325,180 @@ _SECTION_RE = re.compile(
     re.IGNORECASE,
 )
 
-_IBAN_RE = re.compile(r"IBAN\s+([A-Z]{2}\d{2}[A-Z0-9]+)")
+# A line that begins with a date: a transaction row of any table.
+_DATED_ROW_RE = re.compile(rf"^({_SECTION_DATE_PATTERN})(?:\s|$)", re.IGNORECASE)
+
+
+# An amount as Revolut prints it: "€5.00", "¥5", "-$19.61", "29,155.00 TRY".
+_AMOUNT_TOKEN_RE = re.compile(
+    r"(?:[€$£¥₹]\s?-?\d(?:[\d,.]*\d)?|\d[\d,.]*[.,]\d{2}\s?[A-Z]{3}\b)"
+)
+
+#: Horizontal tolerance (points) for two labels to be in one column.
+_COLUMN_TOLERANCE = 3.0
+#: Largest gap (points) between a field label and the value after it.
+_FIELD_GAP = 20.0
+#: Largest gap (points) to a value in an aligned value column: joint-account
+#: statements print the values about 40pt right of the labels. A BIC value
+#: that far is taken only if it is left-aligned with the anchor's value.
+_VALUE_COLUMN_GAP = 60.0
+
+
+def _starts_table(text: str) -> bool:
+    """True if the line *text* begins a table: the account details end here.
+
+    A section heading, a column-header row, the "Reverted" marker or a row
+    that begins with a date and carries an amount (pending tables included).
+    """
+    return bool(
+        _SECTION_RE.match(text)
+        or _looks_like_header_row(text)
+        or _REVERTED_RE.match(text)
+        or _is_dated_row(text)
+    )
+
+
+def _header_words(words: list) -> list:
+    """The words above the first table on the page (see _starts_table)."""
+    lines: dict[int, list] = {}
+    for w in words:
+        lines.setdefault(round(w["top"] / 3) * 3, []).append(w)
+    header: list = []
+    for _, line in sorted(lines.items()):
+        text = " ".join(str(w["text"]) for w in sorted(line, key=lambda w: w["x0"]))
+        if _starts_table(text.strip()):
+            break
+        header.extend(line)
+    return header
+
+
+def _bic_in_details_column(words: list, block: str = "iban") -> str:
+    """The BIC printed in the account-details column, located by position.
+
+    Revolut prints IBAN (or Sort Code, Account Number) and BIC as labelled
+    fields in one column, beside the holder's name and address; text
+    extraction interleaves the two columns, and "BIC" also starts words in
+    names and addresses. So the BIC is read only from a field that is
+    verifiably the bank's: a "BIC" label left-aligned with a verified IBAN or
+    Sort Code field (label followed by a matching value), nearest to it
+    above or below, whose value directly follows the label. Only the words
+    above the first table are considered. *block* names the details block
+    the ACCTID comes from (``"iban"``, or ``"sort"`` for UK details), and
+    only that block's column is searched, so BANKID and ACCTID never come
+    from different blocks. Returns "" if there is no such field; the
+    statement's BANKID must then be configured.
+    """
+    words = [
+        part
+        for w in _header_words(words)
+        if str(w["text"]) != ":"  # "BIC : REVOLT21"
+        for part in _split_label_value(w)
+    ]
+
+    def label(w: dict) -> str:
+        return str(w["text"]).rstrip(":").casefold()
+
+    def value_after(lab: dict, gap: float = _FIELD_GAP) -> dict | None:
+        """The word directly right of *lab* on its line, if any."""
+        after = [
+            w
+            for w in words
+            if abs(w["top"] - lab["top"]) <= 2 and 0 <= w["x0"] - lab["x1"] <= gap
+        ]
+        return min(after, key=lambda w: w["x0"]) if after else None
+
+    def anchor_value(w: dict) -> dict | None:
+        """The value of an anchor field: inline, or in a value column."""
+        if label(w) == "iban":
+            v = value_after(w, _VALUE_COLUMN_GAP)
+            ok = v is not None and re.fullmatch(
+                r"[A-Z]{2}\d{2}[A-Z0-9]{8,30}", str(v["text"])
+            )
+            return v if ok else None
+        if label(w) == "sort":
+            code = value_after(w)
+            v = (
+                value_after(code, _VALUE_COLUMN_GAP)
+                if code is not None and label(code) == "code"
+                else None
+            )
+            ok = v is not None and re.fullmatch(r"\d{6}", str(v["text"]))
+            return v if ok else None
+        return None
+
+    def bic_value(lab: dict, anchor: dict, anchor_val: dict) -> dict | None:
+        """The BIC label's value: inline, or left-aligned with the anchor's value
+        (a value column; the labels differ in width). If the anchor's own value
+        is in a value column, the BIC's must be aligned with it."""
+        inline_anchor = anchor_val["x0"] - anchor["x1"] <= _FIELD_GAP
+        v = value_after(lab)
+        if v is not None and (
+            inline_anchor or abs(v["x0"] - anchor_val["x0"]) <= _COLUMN_TOLERANCE
+        ):
+            return v
+        v = value_after(lab, _VALUE_COLUMN_GAP)
+        if v is not None and abs(v["x0"] - anchor_val["x0"]) <= _COLUMN_TOLERANCE:
+            return v
+        return None
+
+    # Every verified field of the block (a label may repeat in the header).
+    for anchor in (w for w in words if label(w) == block):
+        anchor_val = anchor_value(anchor)
+        if anchor_val is None:
+            continue
+        labels = sorted(
+            (
+                w
+                for w in words
+                if label(w) == "bic"
+                and abs(w["x0"] - anchor["x0"]) <= _COLUMN_TOLERANCE
+            ),
+            key=lambda w: abs(w["top"] - anchor["top"]),
+        )
+        for lab in labels:
+            v = bic_value(lab, anchor, anchor_val)
+            if v is not None:
+                m = _BIC_RE.match(f"BIC {v['text']}")
+                if m and m.end() == len(f"BIC {v['text']}"):
+                    return m.group(1)
+    return ""
+
+
+def _split_label_value(w: dict) -> list[dict]:
+    """Split a word like ``BIC:REVOLT21`` into its label and value words.
+
+    Positions are apportioned by character count, so the value stays
+    directly right of its label.
+    """
+    text = str(w["text"])
+    head, sep, tail = text.partition(":")
+    if not sep or not head or not tail:
+        return [w]
+    split_x = w["x0"] + (w["x1"] - w["x0"]) * (len(head) + 1) / len(text)
+    return [
+        {**w, "text": head + ":", "x1": split_x},
+        {**w, "text": tail, "x0": split_x},
+    ]
+
+
+def _is_dated_row(text: str) -> bool:
+    """True if *text* is a transaction row: a real date, then an amount.
+
+    Header text that starts like a date ("10 Markt 2000", a statement period
+    "1 January 2025 to 31 January 2025") is not a row.
+    """
+    m = _DATED_ROW_RE.match(text)
+    if not m or not _AMOUNT_TOKEN_RE.search(text, m.end()):
+        return False
+    try:
+        _parse_date(m.group(1))
+    except ValueError:
+        return False
+    return True
+
+
+_IBAN_RE = re.compile(r"IBAN[:\s]+([A-Z]{2}\d{2}[A-Z0-9]+)")
+_BIC_RE = re.compile(r"\bBIC[:\s]+([A-Za-z]{6}[A-Za-z0-9]{2}(?:[A-Za-z0-9]{3})?)\b")
 
 # Currency detection. Revolut writes "<CUR> Statement" as a page heading.
 # The word "Statement" is translated on non-English exports, so we accept
@@ -341,8 +522,9 @@ _CURRENCY_RE = re.compile(
     r"^([A-Z]{3})\s+(?:" + "|".join(re.escape(w) for w in _STATEMENT_WORDS) + r")\b.*$",
     re.MULTILINE,
 )
-_SORT_CODE_RE = re.compile(r"Sort Code\s+(\d{6})")
-_ACCOUNT_NUMBER_RE = re.compile(r"Account Number\s+(\d{6,})")
+# Label and value on one line ("Sort Code: 040004"), never across lines.
+_SORT_CODE_RE = re.compile(r"Sort Code[: \t]+(\d{6})(?=\s|$)")
+_ACCOUNT_NUMBER_RE = re.compile(r"Account Number[: \t]+(\d{6,})(?=\s|$)")
 
 # End-of-table marker for the "Reverted" sub-section that Revolut appends
 # at the end of some statements. It lists transactions that were charged
@@ -708,9 +890,14 @@ class RevolutPDFParser(AbstractStatementParser):
         currency: str | None = None,
         account_id: str = "",
         exclude_internal_pocket_transfers: bool = False,
+        bank_id: str = "",
     ):
         self.filename = filename
         self.account_filter = account
+        self.bank_id = bank_id
+        # The account's own ID from the statement (IBAN, or the UK sort code
+        # and account number); the statement's ACCTID derives from it.
+        self._base_account_id = ""
         # PDFs are single-currency by design (Revolut emits one PDF per
         # currency account). _extract_header_info overrides this from the
         # "<CUR> Statement" page heading; "EUR" is just the fallback if
@@ -739,14 +926,17 @@ class RevolutPDFParser(AbstractStatementParser):
         # Version line first so the user reading the convert output can
         # confirm which install of the plugin actually ran (helps when
         # several checkouts / pip / pipx installs coexist).
-        logger.info("ofxstatement-revolut version %s", plugin_version())
+        logger.info(
+            "ofxstatement-revolut version %s (memo format %d)",
+            plugin_version(),
+            MEMO_FORMAT_VERSION,
+        )
         logger.info("Parsing PDF %s", self.filename)
         statement = Statement()
-        statement.bank_id = "Revolut"
 
         # Header extraction (inside _extract_all_transactions) may update
-        # self.currency and self.account_id, so set them on the statement
-        # afterwards.
+        # self.currency, self.bank_id and the base account ID, so the
+        # identity is set on the statement afterwards.
         raw_transactions = self._extract_all_transactions()
 
         # Loud-fail when the PDF has content but we recognised nothing — a
@@ -766,6 +956,7 @@ class RevolutPDFParser(AbstractStatementParser):
                 f"at https://github.com/eduralph/ofxstatement-revolut/issues."
             )
 
+        statement.bank_id = self._statement_bank_id()
         filtered = self._filter_transactions(raw_transactions)
         # The account's own rows before any exclusion: the last one carries
         # the bank's closing balance.
@@ -794,7 +985,7 @@ class RevolutPDFParser(AbstractStatementParser):
             sl = self._to_statement_line(raw)
             statement.lines.append(sl)
 
-        statement.account_id = self.account_id
+        statement.account_id = self._statement_account_id()
 
         # The statement period is the one printed in the section headings,
         # not the first and last line: a month whose first payment is on
@@ -975,12 +1166,12 @@ class RevolutPDFParser(AbstractStatementParser):
         with pdfplumber.open(self.filename) as pdf:
             self._n_pages = len(pdf.pages)
             first_page_text = pdf.pages[0].extract_text() or ""
-            self._extract_header_info(first_page_text)
+            self._extract_header_info(first_page_text, pdf.pages[0].extract_words())
             logger.info(
                 "PDF: %d page(s), currency=%s, account_id=%s",
                 self._n_pages,
                 self.currency,
-                self.account_id or "(not set)",
+                self.account_id or self._base_account_id or "(not found)",
             )
 
             for page_num, page in enumerate(pdf.pages, 1):
@@ -1220,16 +1411,104 @@ class RevolutPDFParser(AbstractStatementParser):
             self._balance_x,
         )
 
-    def _extract_header_info(self, first_page_text: str) -> None:
+    def _extract_header_info(
+        self, first_page_text: str, first_page_words: list | None = None
+    ) -> None:
         m = _CURRENCY_RE.search(first_page_text)
         if m:
             self.currency = m.group(1)
             logger.debug("Currency extracted from PDF: %s", self.currency)
 
+        # The account details stand above the first table; below it a
+        # transaction description ("BIC SERVICES", an IBAN in a transfer)
+        # must not be taken for the account's own. A table starts at a
+        # section heading, a column-header row, the "Reverted" marker or a
+        # row that begins with a date (pending tables included).
+        header_lines: list[str] = []
+        for line in first_page_text.splitlines():
+            if _starts_table(line.strip()):
+                break
+            header_lines.append(line)
+        header_text = "\n".join(header_lines)
+
+        # A configured account_id is the identity; the printed one is then
+        # neither needed nor logged.
         if not self.account_id:
-            self.account_id = self._extract_account_id(first_page_text)
-            if self.account_id:
-                logger.debug("Account ID from PDF: %s", self.account_id)
+            self._base_account_id = self._extract_account_id(header_text)
+            if self._base_account_id:
+                logger.debug("Account ID from PDF: %s", self._base_account_id)
+
+        if not self.bank_id and self._details_block(header_text) == "sort":
+            # UK details carry no BIC; a UK account's bank is identified by
+            # its sort code (the OFX BANKID for UK banks), read from the same
+            # field as the ACCTID.
+            sc = _SORT_CODE_RE.search(header_text)
+            if sc:
+                self.bank_id = sc.group(1)
+                logger.debug("Sort code as BANKID: %s", self.bank_id)
+        if not self.bank_id:
+            bic = _bic_in_details_column(
+                first_page_words or [], block=self._details_block(header_text)
+            )
+            if bic:
+                # Normalised: the same BIC printed with or without "XXX"
+                # gives one identity. A configured bank_id is kept as is.
+                self.bank_id = normalize_bic(bic)
+                logger.debug("BIC from PDF: %s", self.bank_id)
+
+    def _statement_bank_id(self) -> str:
+        """BANKID: the configured ``bank_id``, else the BIC on the statement."""
+        if not self.bank_id:
+            raise ParseError(
+                0,
+                f"{self.filename!r}: no BIC found on the statement; "
+                "set bank_id in the plugin configuration.",
+            )
+        return check_bank_id(self.bank_id, self.filename)
+
+    def _statement_account_id(self) -> str:
+        """ACCTID: one identity per sub-account.
+
+        The configured ``account_id`` wins. Otherwise the main account
+        ("Current") is identified by the statement's IBAN (or UK sort code and
+        account number) and every other sub-account — the deposit, or a
+        shared owner's account — by an ID derived from it
+        (``sub_account_id``), so no two sub-accounts share an identity.
+        """
+        if self.account_id:
+            return self.account_id
+        if not self._base_account_id:
+            raise ParseError(
+                0,
+                f"{self.filename!r}: no IBAN or account number found on the "
+                "statement; set account_id in the plugin configuration.",
+            )
+        # Lower-cased like _filter_transactions, so two owners it tells apart
+        # never share an identity.
+        acct = self.account_filter.lower()
+        if acct == "current":
+            return self._base_account_id
+        sub_account = "deposit" if acct == "deposit" else f"owner:{acct}"
+        return sub_account_id(self._base_account_id, sub_account)
+
+    def _details_block(self, text: str) -> str:
+        """The details block the account ID is read from: "sort" or "iban".
+
+        The same rule as _extract_account_id: a GBP statement with UK
+        coordinates is identified by them, any other by its IBAN.
+        """
+        if self.currency == "GBP" and ("Sort Code" in text or "Account Number" in text):
+            if _SORT_CODE_RE.search(text) and _ACCOUNT_NUMBER_RE.search(text):
+                return "sort"
+            # UK details that cannot be read must not fall back to the
+            # IBAN block: that is another account (the EUR one).
+            raise ParseError(
+                0,
+                f"{self.filename!r}: the UK account details (Sort Code, "
+                "Account Number) cannot be read; set account_id and bank_id "
+                "in the plugin configuration.",
+            )
+        return "iban"
 
     def _extract_account_id(self, text: str) -> str:
         """Extract a stable per-currency account identifier.
@@ -1237,9 +1516,9 @@ class RevolutPDFParser(AbstractStatementParser):
         GBP statements use Sort Code + Account Number (UK bank coordinates)
         and the IBAN field contains the main EUR account — so for GBP we
         prefer the UK coordinates. For other currencies, the first IBAN
-        wins. Returns empty string if nothing is found.
+        wins. Returns an empty string if nothing is found.
         """
-        if self.currency == "GBP":
+        if self._details_block(text) == "sort":
             sc = _SORT_CODE_RE.search(text)
             an = _ACCOUNT_NUMBER_RE.search(text)
             if sc and an:

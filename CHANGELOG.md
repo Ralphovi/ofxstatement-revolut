@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Summary-only PDF statements** (a period without transactions) no longer
+  fail with `RevolutPDFFormatError`; they convert to an empty statement with
+  the selected product's balances from the "Balance summary".
+- **Savings statements** ("Savings Statement") are parsed: Money in/out
+  columns are matched by label (their order differs), wrapped dates and
+  descriptions are joined, and the interest-rate column is ignored.
+
 ## [0.5.0] - 2026-05-09
 
 ### Added

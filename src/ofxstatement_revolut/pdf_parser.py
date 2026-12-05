@@ -758,6 +758,20 @@ class RevolutPDFFormatError(ValueError):
     """Raised when the PDF has content but nothing the parser recognises."""
 
 
+class RevolutNoTransactionsError(ParseError):
+    """Raised for a summary-only statement: a period without transactions.
+
+    The statement is read and checked (identity, balances from the
+    "Balance summary") and kept in ``statement``, but ofxstatement's OFX
+    writer writes no statement without transactions: the file would carry
+    neither the account nor its balances, so the conversion stops instead.
+    """
+
+    def __init__(self, message: str, statement: Statement) -> None:
+        super().__init__(0, message)
+        self.statement = statement
+
+
 # Currencies Revolut writes with a leading symbol (e.g. "$19.61", "€50.00").
 # Anything not in this map is written with a trailing ISO code
 # (e.g. "29,155.00 TRY", "120.50 CHF").
@@ -798,6 +812,16 @@ def _starts_with_date(text: str) -> bool:
     """Whether a line starts with a date ("Jan 5, 2025 Deposit ...")."""
     tokens = text.split()
     return any(_DATE_RE.match(" ".join(tokens[:k])) for k in range(1, 5))
+
+
+def _starts_with_month_day(text: str) -> bool:
+    """Whether a line starts with a month and day ("Jan 5," of a wrapped date)."""
+    tokens = text.split()
+    return (
+        len(tokens) >= 2
+        and tokens[0].rstrip(".,").casefold() in _MONTH_NAMES
+        and re.fullmatch(r"\d{1,2},?", tokens[1]) is not None
+    )
 
 
 def _balance_summary(text: str) -> list[tuple[str, str, str, str, str]]:
@@ -1071,7 +1095,14 @@ class RevolutPDFParser(AbstractStatementParser):
             and self._header_rows_seen == 0
             and self._summary
         ):
-            return self._summary_only_statement(statement)
+            summary = self._summary_only_statement(statement)
+            raise RevolutNoTransactionsError(
+                f"{self.filename!r} has no transactions in its period (a "
+                "summary-only statement). ofxstatement writes no statement "
+                "without transactions, so its account and balances would be "
+                "lost; nothing is converted.",
+                summary,
+            )
 
         # Loud-fail when the PDF has content but we recognised nothing — a
         # silent empty OFX would make the user think the statement was empty.
@@ -1556,15 +1587,27 @@ class RevolutPDFParser(AbstractStatementParser):
                 # A page with transaction rows but no recognised header would
                 # lose its rows without trace. Before the table, a row starts
                 # with a date and holds an amount (the summary page's lines do
-                # not); after it, any amount counts (dates wrap).
+                # not), or its date wraps: a line starts with month and day
+                # ("Jan 1,") on a page with amounts. After it, any amount counts.
                 texts = [
                     " ".join(w["text"] for w in sorted(lw, key=lambda w: w["x0"]))
-                    for lw in lines.values()
+                    for _, lw in sorted(lines.items())
                 ]
-                if any(
-                    re.search(_AMOUNT_TOKEN, t)
-                    and (table_started or _starts_with_date(t))
-                    for t in texts
+                has_amount = [bool(re.search(_AMOUNT_TOKEN, t)) for t in texts]
+                # A wrapped date: "Jan 1," (not a full date, such as a cover
+                # page's period) with its row's amount on one of the next lines.
+                wrapped_row = any(
+                    _starts_with_month_day(t)
+                    and not _starts_with_date(t)
+                    and any(has_amount[i : i + 3])
+                    for i, t in enumerate(texts)
+                )
+                if any(has_amount) and (
+                    table_started
+                    or any(
+                        _starts_with_date(t) and a for t, a in zip(texts, has_amount)
+                    )
+                    or wrapped_row
                 ):
                     raise RevolutPDFFormatError(
                         f"{self.filename!r}: a savings-statement page has "

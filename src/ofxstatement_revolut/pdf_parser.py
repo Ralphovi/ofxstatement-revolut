@@ -25,7 +25,11 @@ import pdfplumber
 from ofxstatement.parser import AbstractStatementParser
 from ofxstatement.statement import Statement, StatementLine
 
-from ofxstatement_revolut import is_internal_pocket_transfer, plugin_version
+from ofxstatement_revolut import (
+    MEMO_FORMAT_VERSION,
+    is_internal_pocket_transfer,
+    plugin_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -732,7 +736,11 @@ class RevolutPDFParser(AbstractStatementParser):
         # Version line first so the user reading the convert output can
         # confirm which install of the plugin actually ran (helps when
         # several checkouts / pip / pipx installs coexist).
-        logger.info("ofxstatement-revolut version %s", plugin_version())
+        logger.info(
+            "ofxstatement-revolut version %s (memo format %d)",
+            plugin_version(),
+            MEMO_FORMAT_VERSION,
+        )
         logger.info("Parsing PDF %s", self.filename)
         statement = Statement()
         statement.bank_id = "Revolut"

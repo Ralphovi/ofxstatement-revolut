@@ -2,6 +2,14 @@ import re
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
+#: Version of the payee/memo format this plugin writes (see README, "Payee,
+#: memo and transaction IDs"). The memo also feeds the synthesised transaction
+#: ID, so a consumer that recognises re-converted lines by date, amount and
+#: memo depends on it staying the same. Any change to how payee or memo are
+#: built must bump this number and be noted in the CHANGELOG; a golden test
+#: pins the current format.
+MEMO_FORMAT_VERSION = 1
+
 
 def plugin_version() -> str:
     """Installed package version, or ``"unknown"`` when unavailable.

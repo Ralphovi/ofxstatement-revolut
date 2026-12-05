@@ -1,6 +1,15 @@
+import hashlib
 import re
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+
+#: Version of the payee/memo format this plugin writes (see README, "Payee,
+#: memo and transaction IDs"). The memo also feeds the synthesised transaction
+#: ID, so a consumer that recognises re-converted lines by date, amount and
+#: memo depends on it staying the same. Any change to how payee or memo are
+#: built must bump this number and be noted in the CHANGELOG; a golden test
+#: pins the current format.
+MEMO_FORMAT_VERSION = 1
 
 
 def plugin_version() -> str:
@@ -86,3 +95,47 @@ def is_internal_pocket_transfer(description: str) -> bool:
     see the module-level comment above for why and the patterns matched.
     """
     return bool(_INTERNAL_POCKET_RE.match(description.strip()))
+
+
+def sub_account_id(base_id: str, sub_account: str) -> str:
+    """A short, stable account ID for a sub-account of the account *base_id*.
+
+    Revolut prints only the main account's IBAN; a deposit or a shared
+    owner's account has none of its own. The ID is the base ID's country
+    code followed by the first 16 hex digits (upper case) of the SHA-256 of
+    ``"<base_id>|<sub-account>"``, where the sub-account is ``deposit`` or
+    ``owner:<name>`` (lower-cased): 18 characters, within OFX's 22-character
+    ACCTID. It changes if Revolut renames the owner; configure ``account_id``
+    to pin an ID.
+    """
+    digest = hashlib.sha256(f"{base_id}|{sub_account}".encode()).hexdigest()
+    return base_id[:2] + digest[:16].upper()
+
+
+def normalize_bic(bic: str) -> str:
+    """The BIC in one spelling: upper case, without the ``XXX`` branch code.
+
+    ``REVOLT21`` and ``REVOLT21XXX`` name the same institution; writing one
+    form keeps one account identity, and the 8-character form fits OFX's
+    9-character BANKID. A real branch code is kept.
+    """
+    bic = bic.strip().upper()
+    return bic[:8] if len(bic) == 11 and bic.endswith("XXX") else bic
+
+
+#: OFX limits BANKID to 9 characters.
+MAX_BANK_ID_LENGTH = 9
+
+
+def check_bank_id(bank_id: str, filename: str) -> str:
+    """*bank_id* if it fits OFX's BANKID, else a ParseError naming the fix."""
+    from ofxstatement.exceptions import ParseError
+
+    if len(bank_id) > MAX_BANK_ID_LENGTH:
+        raise ParseError(
+            0,
+            f"{filename!r}: BANKID {bank_id!r} is longer than OFX's "
+            f"{MAX_BANK_ID_LENGTH} characters; set a shorter bank_id in the "
+            "plugin configuration.",
+        )
+    return bank_id

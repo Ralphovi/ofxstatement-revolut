@@ -65,6 +65,19 @@ The parser handles multi-page statements, multiple date-range sections within
 one PDF, continuation/detail lines, multi-currency filtering (only EUR amounts
 are extracted), and sub-account sections (pockets and savings).
 
+Two further layouts are recognised:
+
+- **Summary-only statements.** A statement of a period without
+  transactions has no transaction table, only the "Balance summary". It
+  converts to an empty statement carrying the selected product's opening
+  and closing balance (`account = Current` takes the `Account (…)` row,
+  `account = Deposit` the `Deposit` row). If the summary shows money in or
+  out, transactions exist that were not found, and the conversion fails.
+- **Savings statements** ("Savings Statement", one savings account). Their
+  table has an interest-rate column and puts *Money in* before *Money
+  out*; dates and descriptions wrap over several lines. Every row belongs
+  to the one account, so `account` does not filter them.
+
 
 ### Transaction types (PDF)
 

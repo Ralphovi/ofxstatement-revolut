@@ -9,6 +9,7 @@ from typing import Optional
 import pytest
 from fpdf import FPDF
 from ofxstatement.exceptions import ParseError
+from ofxstatement.statement import Statement
 from ofxstatement.ui import UI
 
 from ofxstatement_revolut import is_internal_pocket_transfer
@@ -2186,3 +2187,520 @@ class TestCSVParser:
 
         assert type(csv_parser).__name__ == "RevolutCSVParser"
         assert type(pdf_parser).__name__ == "RevolutPDFParser"
+
+
+# --- Layouts without a transaction table (summary-only, savings) -----------
+
+_PT = 72 / 25.4  # points per mm
+
+
+def _new_pdf() -> FPDF:
+    pdf = FPDF()
+    pdf.add_font("dejavu", "", _FONT_PATH)
+    pdf.set_font("dejavu", size=10)
+    pdf.add_page()
+    return pdf
+
+
+def _right(pdf: FPDF, right_pt: float, y: float, text: str) -> None:
+    """Write text right-aligned at right_pt (points), as Revolut prints amounts."""
+    pdf.text(right_pt / _PT - pdf.get_string_width(text), y, text)
+
+
+def _save(pdf: FPDF) -> str:
+    fd, path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    pdf.output(path)
+    return path
+
+
+def _make_summary_only_pdf(
+    rows: list[tuple[str, str, str, str, str]], currency: str = "EUR"
+) -> str:
+    """A statement of a period without transactions: only "Balance summary".
+
+    Each row is (product, opening, money out, money in, closing).
+    """
+    pdf = _new_pdf()
+    pdf.set_font("dejavu", size=16)
+    pdf.text(140, 15, f"{currency} Statement")
+    pdf.set_font("dejavu", size=10)
+    pdf.text(140, 22, "Generated on the Feb 1, 2025")
+    pdf.text(10, 30, "JANE DOE")
+    pdf.text(10, 34, "IBAN DE89370400440532013000")
+    pdf.text(10, 38, "BIC TESTDE2XXXX")
+    pdf.text(10, 50, "Balance summary")
+    pdf.text(180, 56, "Closing")
+    pdf.text(10, 60, "Product")
+    pdf.text(80, 60, "Opening balance")
+    pdf.text(120, 60, "Money out")
+    pdf.text(150, 60, "Money in")
+    pdf.text(180, 64, "balance")
+    y = 72.0
+    for product, *amounts in rows:
+        pdf.text(10, y, product)
+        for x, amount in zip((80, 120, 150, 180), amounts):
+            pdf.text(x, y, amount)
+        y += 6
+    pdf.text(10, y + 6, "The balance on your statement might differ from the balance")
+    return _save(pdf)
+
+
+# Savings-statement columns: right edges (pt) of the header labels.
+_SAV_MONEY_IN = 434.0
+_SAV_MONEY_OUT = 492.0
+_SAV_BALANCE = 550.0
+
+
+_SavingsRow = tuple[
+    tuple[str, ...], tuple[str, ...], Optional[str], Optional[str], str, Optional[str]
+]
+
+
+def _make_savings_pdf(
+    pages: list[list[_SavingsRow]],
+    split_header: bool = False,
+    drop_header_on: int | None = None,
+) -> str:
+    """A "Savings Statement": one account, one table, wrapped cells.
+
+    Each row is (date lines, description lines, money in, money out, balance,
+    rate). A cell's lines are centred on the amount line, as Revolut wraps
+    them ("Jan 12," above, "2025" below).
+    """
+    pdf = _new_pdf()
+    first = True
+    for page_no, rows in enumerate(pages):
+        if not first:
+            pdf.add_page()
+        pdf.set_font("dejavu", size=16)
+        pdf.text(130, 25, "Savings Statement")
+        pdf.set_font("dejavu", size=10)
+        pdf.text(150, 37, "Generated on the Apr 2, 2025")
+        pdf.text(148, 41, "Period: Jan 1, 2025 – Mar 31, 2025")
+        y = 55.0
+        if first:
+            pdf.text(15, y, "Transactions from Jan 1, 2025 to Mar 31, 2025")
+            y += 10
+            first = False
+        header = page_no != drop_header_on
+        if header:
+            pdf.text(115, y - 2, "Interest")
+            pdf.text(15, y, "Date")
+            pdf.text(42, y, "Description")
+        for right, label in (
+            (_SAV_MONEY_IN, "Money in"),
+            (_SAV_MONEY_OUT, "Money out"),
+            (_SAV_BALANCE, "Balance"),
+        ):
+            if not header:
+                continue
+            if split_header and " " in label:
+                # Two words far enough apart to be extracted separately.
+                word1, word2 = label.split(" ")
+                _right(pdf, right - 20, y, word1)
+                _right(pdf, right, y, word2)
+            else:
+                _right(pdf, right, y, label)
+        if header:
+            pdf.text(115, y + 2, "rate")
+        y += 14
+        for date_lines, desc_lines, money_in, money_out, balance, rate in rows:
+            # A row is as tall as its longest wrapped cell.
+            half = (max(len(date_lines), len(desc_lines)) - 1) * 2.1
+            y += half
+            for col_x, cell in ((15, date_lines), (42, desc_lines)):
+                top = y - (len(cell) - 1) * 2.1
+                for i, part in enumerate(cell):
+                    pdf.text(col_x, top + i * 4.2, part)
+            if rate:
+                pdf.text(115, y, rate)
+            for right, amount in (
+                (_SAV_MONEY_IN, money_in),
+                (_SAV_MONEY_OUT, money_out),
+                (_SAV_BALANCE, balance),
+            ):
+                if amount:
+                    _right(pdf, right, y, amount)
+            y += 12 + half
+    return _save(pdf)
+
+
+class TestSummaryOnlyPDF:
+    @pytest.mark.parametrize(
+        ("account", "opening", "closing"),
+        [("Current", "12.50", "12.50"), ("Deposit", "300.00", "300.00")],
+    )
+    def test_converts_to_an_empty_statement_with_the_product_balances(
+        self, account: str, opening: str, closing: str
+    ) -> None:
+        path = _make_summary_only_pdf(
+            [
+                ("Account (Current Account)", "€12.50", "€0.00", "€0.00", "€12.50"),
+                ("Deposit", "€300.00", "€0.00", "€0.00", "€300.00"),
+                ("Total", "€312.50", "€0.00", "€0.00", "€312.50"),
+            ]
+        )
+        try:
+            stmt = RevolutPlugin(UI(), {"account": account}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert stmt.lines == []
+        assert stmt.currency == "EUR"
+        assert stmt.start_balance == Decimal(opening)
+        assert stmt.end_balance == Decimal(closing)
+
+    def test_suffix_currency_amounts(self) -> None:
+        path = _make_summary_only_pdf(
+            [
+                (
+                    "Account (Current Account)",
+                    "1,250.00 TRY",
+                    "0.00 TRY",
+                    "0.00 TRY",
+                    "1,250.00 TRY",
+                ),
+                ("Total", "1,250.00 TRY", "0.00 TRY", "0.00 TRY", "1,250.00 TRY"),
+            ],
+            currency="TRY",
+        )
+        try:
+            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert stmt.lines == []
+        assert stmt.end_balance == Decimal("1250.00")
+
+    def test_money_moved_without_a_table_fails(self) -> None:
+        """Money in or out with no table means transactions were missed."""
+        path = _make_summary_only_pdf(
+            [
+                ("Account (Current Account)", "€12.50", "€2.50", "€0.00", "€10.00"),
+                ("Total", "€12.50", "€2.50", "€0.00", "€10.00"),
+            ]
+        )
+        try:
+            parser = RevolutPlugin(UI(), {}).get_parser(path)
+            with pytest.raises(RevolutPDFFormatError, match="money in or out"):
+                parser.parse()
+        finally:
+            os.unlink(path)
+
+
+_SAVINGS_PAGE1: list[_SavingsRow] = [
+    (
+        ("Jan 1, 2025",),
+        ("Deposit to 'Rainy Day Savings'",),
+        "€500.00",
+        None,
+        "€500.00",
+        None,
+    ),
+    (
+        ("Jan 2, 2025",),
+        ("Net Interest Paid to 'Rainy Day Savings' for Jan 1,", "2025"),
+        "€0.04",
+        None,
+        "€500.04",
+        "2.50%",
+    ),
+]
+_SAVINGS_PAGE2: list[_SavingsRow] = [
+    (
+        ("Jan 15,", "2025"),
+        ("Withdrawal from 'Rainy Day Savings'",),
+        None,
+        "€200.00",
+        "€300.04",
+        None,
+    ),
+    (
+        ("Jan 16,", "2025"),
+        ("Net Interest Paid to 'Rainy Day Savings' for Jan 15,", "2025"),
+        "€0.02",
+        None,
+        "€300.06",
+        "2.50%",
+    ),
+]
+
+
+class TestSavingsStatementPDF:
+    def _parse(
+        self,
+        pages: list[list[_SavingsRow]] | None = None,
+        settings: dict[str, str] | None = None,
+        split_header: bool = False,
+    ) -> Statement:
+        path = _make_savings_pdf(
+            pages or [_SAVINGS_PAGE1, _SAVINGS_PAGE2], split_header=split_header
+        )
+        try:
+            return RevolutPlugin(UI(), settings or {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+
+    def test_rows_across_pages_with_wrapped_dates(self) -> None:
+        stmt = self._parse()
+        assert [
+            (line.date.day if line.date else None, line.amount) for line in stmt.lines
+        ] == [
+            (1, Decimal("500.00")),
+            (2, Decimal("0.04")),
+            (15, Decimal("-200.00")),
+            (16, Decimal("0.02")),
+        ]
+        assert stmt.end_balance == Decimal("300.06")
+        assert stmt.start_balance == Decimal("0.00")
+        stmt.assert_valid()
+
+    def test_interest_rows_are_interest(self) -> None:
+        stmt = self._parse()
+        assert [line.trntype for line in stmt.lines] == [
+            "CREDIT",
+            "INT",
+            "DEBIT",
+            "INT",
+        ]
+
+    def test_signed_money_out_is_a_debit_either_way(self) -> None:
+        rows: list[_SavingsRow] = [
+            (
+                ("Jan 1, 2025",),
+                ("Deposit to 'Rainy Day Savings'",),
+                "€5.00",
+                None,
+                "€5.00",
+                None,
+            ),
+            (
+                ("Jan 2, 2025",),
+                ("Withdrawal from 'Rainy Day Savings'",),
+                None,
+                "-€1.00",
+                "€4.00",
+                None,
+            ),
+            (
+                ("Jan 3, 2025",),
+                ("Withdrawal from 'Rainy Day Savings'",),
+                None,
+                "€-1.00",
+                "€3.00",
+                None,
+            ),
+        ]
+        stmt = self._parse([rows])
+        assert [line.amount for line in stmt.lines] == [
+            Decimal("5.00"),
+            Decimal("-1.00"),
+            Decimal("-1.00"),
+        ]
+
+    def test_long_description_on_a_single_row_page(self) -> None:
+        row: _SavingsRow = (
+            ("Jan 20,", "2025"),
+            ("Transfer to 'Rainy Day Savings'", "line two", "line three", "line four"),
+            "€1.00",
+            None,
+            "€1.00",
+            None,
+        )
+        stmt = self._parse([[row]])
+        text = " ".join(filter(None, (stmt.lines[0].payee, stmt.lines[0].memo)))
+        for part in ("Transfer to", "line two", "line three", "line four"):
+            assert part in text
+
+    def test_wrapped_description_is_joined_in_reading_order(self) -> None:
+        stmt = self._parse()
+        assert "for Jan 1, 2025" in (stmt.lines[1].payee or "") + (
+            stmt.lines[1].memo or ""
+        )
+
+    def test_money_in_left_of_money_out_keeps_signs(self) -> None:
+        """The savings layout puts Money in before Money out."""
+        stmt = self._parse()
+        assert stmt.lines[0].amount == Decimal("500.00")
+        assert stmt.lines[2].amount == Decimal("-200.00")
+
+    def test_header_labels_split_into_words(self) -> None:
+        stmt = self._parse(split_header=True)
+        assert [line.amount for line in stmt.lines][:3] == [
+            Decimal("500.00"),
+            Decimal("0.04"),
+            Decimal("-200.00"),
+        ]
+
+    def test_currency_comes_from_the_amounts(self) -> None:
+        def pounds(a: str | None) -> str | None:
+            return a.replace("€", "£") if a else a
+
+        pages: list[list[_SavingsRow]] = [
+            [
+                (
+                    dates,
+                    desc,
+                    pounds(m_in),
+                    pounds(m_out),
+                    balance.replace("€", "£"),
+                    rate,
+                )
+                for dates, desc, m_in, m_out, balance, rate in page
+            ]
+            for page in (_SAVINGS_PAGE1, _SAVINGS_PAGE2)
+        ]
+        assert self._parse(pages).currency == "GBP"
+        with pytest.raises(RevolutPDFFormatError, match="is in GBP"):
+            self._parse(pages, {"currency": "EUR"})
+
+    def test_long_wrapped_description_keeps_every_line(self) -> None:
+        long_row: _SavingsRow = (
+            ("Jan 20,", "2025"),
+            ("Transfer to 'Rainy Day Savings'", "line two", "line three", "line four"),
+            "€1.00",
+            None,
+            "€301.06",
+            None,
+        )
+        stmt = self._parse([_SAVINGS_PAGE1, [*_SAVINGS_PAGE2, long_row]])
+        text = " ".join(filter(None, (stmt.lines[-1].payee, stmt.lines[-1].memo)))
+        for part in ("Transfer to", "line two", "line three", "line four"):
+            assert part in text
+
+    def test_rows_of_different_heights_keep_their_lines(self) -> None:
+        tall: _SavingsRow = (
+            ("Jan 20,", "2025"),
+            tuple(f"part {i}" for i in range(1, 9)),
+            "€1.00",
+            None,
+            "€301.06",
+            None,
+        )
+        short: _SavingsRow = (
+            ("Jan 21, 2025",),
+            ("Deposit to 'Rainy Day Savings'",),
+            "€2.00",
+            None,
+            "€303.06",
+            None,
+        )
+        stmt = self._parse([_SAVINGS_PAGE1, [*_SAVINGS_PAGE2, tall, short]])
+        tall_text = " ".join(filter(None, (stmt.lines[-2].payee, stmt.lines[-2].memo)))
+        short_text = " ".join(filter(None, (stmt.lines[-1].payee, stmt.lines[-1].memo)))
+        assert "part 8" in tall_text
+        assert "part" not in short_text
+
+    def test_continuation_page_without_header_fails(self) -> None:
+        path = _make_savings_pdf([_SAVINGS_PAGE1, _SAVINGS_PAGE2], drop_header_on=1)
+        try:
+            parser = RevolutPlugin(UI(), {}).get_parser(path)
+            with pytest.raises(RevolutPDFFormatError, match="no recognisable header"):
+                parser.parse()
+        finally:
+            os.unlink(path)
+
+    def test_zero_placeholder_does_not_mask_a_credit(self) -> None:
+        rows: list[_SavingsRow] = [
+            (
+                ("Jan 1, 2025",),
+                ("Deposit to 'Rainy Day Savings'",),
+                "€5.00",
+                "€0.00",
+                "€5.00",
+                None,
+            ),
+            (
+                ("Jan 2, 2025",),
+                ("Withdrawal from 'Rainy Day Savings'",),
+                "€0.00",
+                "€1.00",
+                "€4.00",
+                None,
+            ),
+        ]
+        stmt = self._parse([rows])
+        assert [line.amount for line in stmt.lines] == [
+            Decimal("5.00"),
+            Decimal("-1.00"),
+        ]
+
+    def test_percentage_in_a_description_is_kept(self) -> None:
+        rows: list[_SavingsRow] = [
+            (
+                ("Jan 1, 2025",),
+                ("Interest rate changed to", "2.75%", "for 'Rainy Day Savings'"),
+                "€5.00",
+                None,
+                "€5.00",
+                None,
+            ),
+        ]
+        stmt = self._parse([rows])
+        text = " ".join(filter(None, (stmt.lines[0].payee, stmt.lines[0].memo)))
+        assert "2.75%" in text
+
+    def test_first_table_page_without_header_fails(self) -> None:
+        path = _make_savings_pdf([_SAVINGS_PAGE1, _SAVINGS_PAGE2], drop_header_on=0)
+        try:
+            parser = RevolutPlugin(UI(), {}).get_parser(path)
+            with pytest.raises(RevolutPDFFormatError, match="no recognisable header"):
+                parser.parse()
+        finally:
+            os.unlink(path)
+
+
+class TestSummaryOnlyChecks:
+    def test_missing_product_row_fails(self) -> None:
+        path = _make_summary_only_pdf(
+            [
+                ("Account (Current Account)", "€12.50", "€2.50", "€0.00", "€10.00"),
+                ("Total", "€12.50", "€2.50", "€0.00", "€10.00"),
+            ]
+        )
+        try:
+            parser = RevolutPlugin(UI(), {"account": "Deposit"}).get_parser(path)
+            with pytest.raises(RevolutPDFFormatError, match="no row for account"):
+                parser.parse()
+        finally:
+            os.unlink(path)
+
+    def test_negative_balance_with_sign_before_symbol(self) -> None:
+        path = _make_summary_only_pdf(
+            [
+                ("Account (Current Account)", "-€3.20", "€0.00", "€0.00", "-€3.20"),
+                ("Total", "-€3.20", "€0.00", "€0.00", "-€3.20"),
+            ]
+        )
+        try:
+            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert stmt.end_balance == Decimal("-3.20")
+
+    def test_multi_character_prefix(self) -> None:
+        path = _make_summary_only_pdf(
+            [
+                ("Account (Current Account)", "A$7.00", "A$0.00", "A$0.00", "A$7.00"),
+                ("Total", "A$7.00", "A$0.00", "A$0.00", "A$7.00"),
+            ],
+            currency="AUD",
+        )
+        try:
+            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert stmt.end_balance == Decimal("7.00")
+
+
+def test_summary_rows_outside_the_balance_summary_are_ignored() -> None:
+    """Without a "Balance summary" table, the PDF is still unrecognised."""
+    pdf = _new_pdf()
+    pdf.text(140, 15, "EUR Statement")
+    pdf.text(10, 40, "Account (Current Account) €1.00 €0.00 €0.00 €1.00")
+    path = _save(pdf)
+    try:
+        parser = RevolutPlugin(UI(), {}).get_parser(path)
+        with pytest.raises(RevolutPDFFormatError, match="layout may have changed"):
+            parser.parse()
+    finally:
+        os.unlink(path)

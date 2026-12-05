@@ -353,6 +353,23 @@ _ACCOUNT_NUMBER_RE = re.compile(r"Account Number\s+(\d{6,})")
 # English-only: add localizations when real non-English samples appear.
 _REVERTED_RE = re.compile(r"^Reverted\b", re.IGNORECASE)
 
+# A statement of one savings account ("Savings Statement"): one table under
+# "Transactions from <date> to <date>", columns Date | Description |
+# (interest rate) | Money in | Money out | Balance, descriptions wrapped
+# above and below the date line.
+_SAVINGS_TITLE_RE = re.compile(r"^Savings Statement\b")
+_SAVINGS_SECTION_RE = re.compile(
+    rf"^Transactions from ({_SECTION_DATE_PATTERN}) to ({_SECTION_DATE_PATTERN})$",
+    re.IGNORECASE,
+)
+_RATE_RE = re.compile(r"^-?\d+(?:[.,]\d+)?%$")
+# How far (pt) below the column header its second line (the rate column's
+# "Interest" / "rate") sits.
+_SAVINGS_HEADER_SPAN = 9
+# Lines further apart than this many text heights belong to different rows.
+_SAVINGS_ROW_GAP = 1.75
+
+
 # ── Column header aliases ────────────────────────────────────────────────────
 #
 # Used both to detect the transaction-table header row AND to calibrate
@@ -579,6 +596,67 @@ _ALL_PREFIXES = sorted(set(_PREFIX_SYMBOLS.values()), key=len, reverse=True)
 _LEADING_PREFIX_RE = re.compile(
     r"^(?:" + "|".join(re.escape(p) for p in _ALL_PREFIXES) + r")\s*"
 )
+
+# An amount as Revolut prints it: "€5.00", "-£1,234.56", "A$3.00",
+# "29,155.00 TRY".
+_AMOUNT_TOKEN = (
+    r"-?(?:"
+    + "|".join(re.escape(p) for p in _ALL_PREFIXES)
+    + r")-?[\d,]*\d(?:\.\d+)?|-?[\d,]*\d\.\d{2} [A-Z]{3}"
+)
+# A row of the "Balance summary" table: product, then opening balance,
+# money out, money in, closing balance.
+_SUMMARY_ROW_RE = re.compile(
+    rf"^(?P<product>.+?) (?P<opening>{_AMOUNT_TOKEN}) (?P<out>{_AMOUNT_TOKEN}) "
+    rf"(?P<inn>{_AMOUNT_TOKEN}) (?P<closing>{_AMOUNT_TOKEN})$"
+)
+
+
+def _starts_with_date(text: str) -> bool:
+    """Whether a line starts with a date ("Jan 5, 2025 Deposit ...")."""
+    tokens = text.split()
+    return any(_DATE_RE.match(" ".join(tokens[:k])) for k in range(1, 5))
+
+
+def _balance_summary(text: str) -> list[tuple[str, str, str, str, str]]:
+    """Rows of the "Balance summary" table: (product, opening, out, in, closing).
+
+    Only rows under the "Balance summary" heading and its column labels
+    count, up to the "Total" row.
+    """
+    rows: list[tuple[str, str, str, str, str]] = []
+    state = "before"
+    for line in text.splitlines():
+        line = line.strip()
+        if state == "before":
+            if line == "Balance summary":
+                state = "heading"
+        elif state == "heading":
+            if line.startswith("Product") and "Opening balance" in line:
+                state = "rows"
+        else:
+            m = _SUMMARY_ROW_RE.match(line)
+            if m and m["product"].lower().startswith("total"):
+                break
+            if m:
+                rows.append(
+                    (m["product"], m["opening"], m["out"], m["inn"], m["closing"])
+                )
+    return rows
+
+
+def _amount_currency(text: str) -> str | None:
+    """The currency an amount is printed in ("€5.00" -> EUR), if known."""
+    body = text.strip().lstrip("-")
+    for code, prefix in sorted(
+        _PREFIX_SYMBOLS.items(), key=lambda kv: len(kv[1]), reverse=True
+    ):
+        if body.startswith(prefix):
+            return code
+    m = re.search(r"\s([A-Z]{3})$", body)
+    return m.group(1) if m else None
+
+
 # Trailing three-letter ISO code, optionally preceded by whitespace.
 _TRAILING_CODE_RE = re.compile(r"\s*[A-Z]{3}$")
 
@@ -624,11 +702,18 @@ PDF_TXN_TYPE_MAP: list[tuple[str, str]] = [
 
 
 def _parse_amount(text: str) -> Decimal:
-    """Strip leading symbol / trailing ISO code / thousands separators."""
+    """Strip leading symbol / trailing ISO code / thousands separators.
+
+    A minus sign may precede the symbol ("-€12.50") or follow it.
+    """
+    text = text.strip()
+    negative = text.startswith("-")
+    if negative:
+        text = text[1:]
     cleaned = _LEADING_PREFIX_RE.sub("", text)
     cleaned = _TRAILING_CODE_RE.sub("", cleaned)
     cleaned = cleaned.replace(",", "").strip()
-    return Decimal(cleaned)
+    return -Decimal(cleaned) if negative else Decimal(cleaned)
 
 
 def _is_primary_amount(text: str, currency: str) -> bool:
@@ -700,6 +785,38 @@ class _RawTransaction:
         self.owner = owner
 
 
+def _savings_columns(line_words: list) -> dict[str, dict]:
+    """The savings table's columns from its header row, by whole label.
+
+    "Money in" and "Money out" share their first token and their order
+    differs from the account table's, so labels are matched whole; a label
+    split into two words ("Money", "in") is joined.
+    """
+    labels = {
+        a.casefold(): col for col, aliases in _HEADER_ALIASES.items() for a in aliases
+    }
+    words = sorted(line_words, key=lambda w: w["x0"])
+    columns: dict[str, dict] = {}
+    i = 0
+    while i < len(words):
+        one = words[i]["text"].strip().casefold()
+        two = (
+            f"{one} {words[i + 1]['text'].strip().casefold()}"
+            if i + 1 < len(words)
+            else None
+        )
+        if two in labels:
+            columns.setdefault(
+                labels[two], {**words[i], "x1": words[i + 1]["x1"], "text": two}
+            )
+            i += 2
+            continue
+        if one in labels:
+            columns.setdefault(labels[one], words[i])
+        i += 1
+    return columns
+
+
 class RevolutPDFParser(AbstractStatementParser):
     def __init__(
         self,
@@ -716,6 +833,7 @@ class RevolutPDFParser(AbstractStatementParser):
         # "<CUR> Statement" page heading; "EUR" is just the fallback if
         # neither config nor heading provides a value.
         self.currency = currency or "EUR"
+        self._configured_currency = currency
         self.account_id = account_id
         self.exclude_internal_pocket_transfers = exclude_internal_pocket_transfers
         # Column x-thresholds — recalibrated when the header row is parsed.
@@ -723,6 +841,11 @@ class RevolutPDFParser(AbstractStatementParser):
         self._money_out_x = _DEFAULT_MONEY_OUT_X
         self._money_in_x = _DEFAULT_MONEY_IN_X
         self._balance_x = _DEFAULT_BALANCE_X
+        # A "Savings Statement" (one savings account; see _SAVINGS_TITLE_RE).
+        self._savings = False
+        # Rows of the first page's "Balance summary" table:
+        # (product, opening, money out, money in, closing).
+        self._summary: list[tuple[str, str, str, str, str]] = []
         # Diagnostic counters populated by _extract_all_transactions.
         self._n_pages = 0
         self._sections_seen = 0
@@ -741,6 +864,17 @@ class RevolutPDFParser(AbstractStatementParser):
         # self.currency and self.account_id, so set them on the statement
         # afterwards.
         raw_transactions = self._extract_all_transactions()
+
+        # A statement of an account without transactions in its period is
+        # only the "Balance summary" table: an empty statement, with the
+        # balances of the selected product.
+        if (
+            not raw_transactions
+            and self._sections_seen == 0
+            and self._header_rows_seen == 0
+            and self._summary
+        ):
+            return self._summary_only_statement(statement)
 
         # Loud-fail when the PDF has content but we recognised nothing — a
         # silent empty OFX would make the user think the statement was empty.
@@ -824,6 +958,55 @@ class RevolutPDFParser(AbstractStatementParser):
 
         return statement
 
+    def _summary_only_statement(self, statement: Statement) -> Statement:
+        """An empty statement from a summary-only PDF (no transactions).
+
+        Its balances are the selected product's opening and closing balance
+        from the "Balance summary" table; money in and out must be zero, or
+        transactions exist that the parser did not find.
+        """
+        statement.currency = self.currency
+        statement.account_id = self.account_id
+        row = self._summary_row()
+        if row is None:
+            # Without the selected product's row, nothing shows that it had
+            # no activity in the period.
+            raise RevolutPDFFormatError(
+                f"{self.filename!r}: no transaction table was recognised and "
+                f"the balance summary has no row for account="
+                f"{self.account_filter!r}."
+            )
+        _, opening, out, inn, closing = row
+        if _parse_amount(out) != 0 or _parse_amount(inn) != 0:
+            raise RevolutPDFFormatError(
+                f"{self.filename!r}: the balance summary shows money in or "
+                "out, but no transaction table was recognised."
+            )
+        if _amount_currency(closing) != self.currency:
+            raise RevolutPDFFormatError(
+                f"{self.filename!r}: the balance summary is in "
+                f"{_amount_currency(closing)}, the statement in {self.currency}."
+            )
+        logger.info("Summary-only statement (no transactions in the period)")
+        statement.start_balance = _parse_amount(opening)
+        statement.end_balance = _parse_amount(closing)
+        return statement
+
+    def _summary_row(self) -> tuple[str, str, str, str, str] | None:
+        """The "Balance summary" row of the selected account, if any.
+
+        "Current" is the first "Account (...)" row and "Deposit" the
+        "Deposit" row; a summary-only statement lists no owner rows.
+        """
+        acct = self.account_filter.lower()
+        for row in self._summary:
+            product = row[0].lower()
+            if acct == "current" and product.startswith("account"):
+                return row
+            if acct == "deposit" and product.startswith("deposit"):
+                return row
+        return None
+
     def _filter_transactions(
         self, raw_transactions: list[_RawTransaction]
     ) -> list[_RawTransaction]:
@@ -835,6 +1018,10 @@ class RevolutPDFParser(AbstractStatementParser):
         - An owner name (e.g. "Andrew", "MATTHEW"): all transactions belonging
           to that sub-account (current account, pockets, and savings combined)
         """
+        if self._savings:
+            # A savings statement holds one account: every row is its own.
+            return raw_transactions
+
         acct = self.account_filter.lower()
 
         if acct in ("current", "deposit"):
@@ -866,6 +1053,11 @@ class RevolutPDFParser(AbstractStatementParser):
             self._n_pages = len(pdf.pages)
             first_page_text = pdf.pages[0].extract_text() or ""
             self._extract_header_info(first_page_text)
+            self._summary = _balance_summary(first_page_text)
+            first_line = first_page_text.lstrip().split("\n", 1)[0]
+            if _SAVINGS_TITLE_RE.match(first_line):
+                self._savings = True
+                return self._extract_savings_transactions(pdf)
             logger.info(
                 "PDF: %d page(s), currency=%s, account_id=%s",
                 self._n_pages,
@@ -1012,6 +1204,179 @@ class RevolutPDFParser(AbstractStatementParser):
         if current_txn:
             transactions.append(current_txn)
 
+        return transactions
+
+    def _extract_savings_transactions(self, pdf) -> list[_RawTransaction]:  # type: ignore[no-untyped-def]
+        """Rows of a "Savings Statement" (see _SAVINGS_TITLE_RE).
+
+        Per page: the table starts at its column-header row. Each date line
+        is a transaction; a description line belongs to the nearest date line
+        (descriptions wrap above and below it). Amounts are right-aligned,
+        so each goes to the header (Money in, Money out, Balance) whose right
+        edge is nearest to its own; the interest-rate column is ignored.
+        """
+        transactions: list[_RawTransaction] = []
+        currencies: set[str | None] = set()
+        table_started = False
+        for page in pdf.pages:
+            words = page.extract_words(keep_blank_chars=True)
+            lines = self._group_words_by_line(words)
+            header_y = None
+            columns: dict[str, dict] = {}
+            for y, line_words in sorted(lines.items()):
+                text = " ".join(
+                    w["text"] for w in sorted(line_words, key=lambda w: w["x0"])
+                ).strip()
+                if _SAVINGS_SECTION_RE.match(text):
+                    self._sections_seen += 1
+                    continue
+                if header_y is None and _looks_like_header_row(text):
+                    header_y = y
+                    self._header_rows_seen += 1
+                    columns = _savings_columns(line_words)
+                    missing = {
+                        "date",
+                        "description",
+                        "money_in",
+                        "money_out",
+                        "balance",
+                    } - set(columns)
+                    if missing:
+                        raise RevolutPDFFormatError(
+                            f"{self.filename!r}: savings-statement table header "
+                            f"without the column(s) {sorted(missing)}."
+                        )
+            if header_y is None:
+                # A page with transaction rows but no recognised header would
+                # lose its rows without trace. Before the table, a row starts
+                # with a date and holds an amount (the summary page's lines do
+                # not); after it, any amount counts (dates wrap).
+                texts = [
+                    " ".join(w["text"] for w in sorted(lw, key=lambda w: w["x0"]))
+                    for lw in lines.values()
+                ]
+                if any(
+                    re.search(_AMOUNT_TOKEN, t)
+                    and (table_started or _starts_with_date(t))
+                    for t in texts
+                ):
+                    raise RevolutPDFFormatError(
+                        f"{self.filename!r}: a savings-statement page has "
+                        "transaction rows but no recognisable header."
+                    )
+                continue
+            table_started = True
+            desc_x = columns["description"]["x0"]
+            money_cols = {
+                k: columns[k]["x1"] for k in ("money_in", "money_out", "balance")
+            }
+            # Amounts are right-aligned under their header, so they end past
+            # the leftmost money header's start; an amount quoted in a
+            # description ends well before it.
+            amounts_from_x = min(
+                columns[k]["x0"] for k in ("money_in", "money_out", "balance")
+            )
+            # A row is anchored on its amount line; its date and description
+            # wrap onto the lines around it ("Mar 12," above, "2025" below).
+            anchors: list[dict] = []
+            fragments: list[tuple[int, str, str]] = []  # (y, date, desc)
+            for y, line_words in sorted(lines.items()):
+                if y <= header_y:
+                    continue
+                date_parts, desc_parts, amounts = [], [], {}
+                for w in sorted(line_words, key=lambda w: w["x0"]):
+                    t = w["text"].strip()
+                    if w["x1"] <= desc_x:
+                        date_parts.append(t)
+                    elif _RATE_RE.match(t) and w["x0"] > desc_x + 2:
+                        # The interest-rate column (a percentage that starts
+                        # a description line is description text).
+                        continue
+                    elif re.fullmatch(_AMOUNT_TOKEN, t) and w["x1"] > amounts_from_x:
+                        col = min(
+                            money_cols, key=lambda k: abs(money_cols[k] - w["x1"])
+                        )
+                        # Money in/out are magnitudes (the column is the
+                        # direction); only the balance keeps its sign.
+                        amounts[col] = t if col == "balance" else t.replace("-", "")
+                    else:
+                        desc_parts.append(t)
+                if "money_in" in amounts and "money_out" in amounts:
+                    # A 0.00 placeholder in one column is no movement.
+                    for col in ("money_in", "money_out"):
+                        if _parse_amount(amounts[col]) == 0:
+                            del amounts[col]
+                            break
+                if amounts:
+                    anchors.append({"y": y, "amounts": amounts, "frags": []})
+                fragments.append((y, " ".join(date_parts), " ".join(desc_parts)))
+            # A row's lines (amount line plus wrapped date/description lines)
+            # sit at most one text line apart (about 1.3 text heights); rows
+            # are separated by a wider gap (about 2.3). Group the lines at
+            # gaps wider than _SAVINGS_ROW_GAP text heights; each group with
+            # an amount line is one row.
+            items = sorted(
+                [(r["y"], r) for r in anchors]
+                + [
+                    (y, (y, d, t))
+                    for y, d, t in fragments
+                    if (d or t) and y - header_y > _SAVINGS_HEADER_SPAN
+                ],
+                key=lambda item: item[0],
+            )
+            heights = sorted(w["bottom"] - w["top"] for w in words)
+            split_gap = _SAVINGS_ROW_GAP * heights[len(heights) // 2]
+            groups: list[list] = []
+            prev_y = None
+            for y, item in items:
+                if prev_y is None or y - prev_y > split_gap:
+                    groups.append([])
+                groups[-1].append((y, item))
+                prev_y = y
+            for group in groups:
+                rows_in = [item for _, item in group if isinstance(item, dict)]
+                if not rows_in:
+                    continue  # not part of a row (e.g. a note under the table)
+                for y, item in group:
+                    if isinstance(item, tuple):
+                        row = min(rows_in, key=lambda r: abs(r["y"] - y))
+                        row["frags"].append(item)
+            for r in anchors:
+                frags = sorted(r["frags"])
+                date_text = " ".join(d for _, d, _ in frags if d)
+                description = " ".join(t for _, _, t in frags if t)
+                if not _DATE_RE.match(date_text):
+                    raise RevolutPDFFormatError(
+                        f"{self.filename!r}: a savings-statement row with amounts "
+                        "has no readable date."
+                    )
+                currencies.update(_amount_currency(a) for a in r["amounts"].values())
+                transactions.append(
+                    _RawTransaction(
+                        date_str=date_text,
+                        description=description,
+                        money_out=r["amounts"].get("money_out"),
+                        money_in=r["amounts"].get("money_in"),
+                        balance=r["amounts"].get("balance"),
+                        section="Deposit",
+                        owner=None,
+                    )
+                )
+        # The title names no currency; the amounts do.
+        if currencies:
+            if len(currencies) != 1 or None in currencies:
+                raise RevolutPDFFormatError(
+                    f"{self.filename!r}: savings-statement amounts are not in "
+                    "one recognisable currency."
+                )
+            (found,) = currencies
+            assert found is not None
+            if self._configured_currency and found != self._configured_currency:
+                raise RevolutPDFFormatError(
+                    f"{self.filename!r}: the savings statement is in {found}, "
+                    f"currency = {self._configured_currency} is configured."
+                )
+            self.currency = found
         return transactions
 
     def _calibrate_from_header(self, line_words: list) -> None:

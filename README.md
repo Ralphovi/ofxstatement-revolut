@@ -171,6 +171,44 @@ does not distinguish them in its exports:
 | `OTHER` | Catch-all | `DEBIT`/`CREDIT` fallback is more informative |
 
 
+## Payee, memo and transaction IDs (memo format 1)
+
+The payee and memo are part of this plugin's output contract: the synthesised
+transaction ID is derived from them, and a consumer that recognises a
+re-converted line by its date, amount and memo relies on both staying the
+same. The format is versioned as `MEMO_FORMAT_VERSION` (currently **1**,
+logged with the plugin version on every conversion); any change to it bumps
+the version and is noted in the CHANGELOG.
+
+IDs are the first 16 hex digits of the SHA-256 of the UTF-8 string
+`<date>|<amount>|<text>`, where the date is the transaction's datetime in ISO
+form and the amount the string form of the resulting decimal — after any
+fee arithmetic, so its decimals follow Python's `Decimal`: `-10.00`,
+`1500.00`, `-100` for a `¥100` PDF debit, but `50.00` for a CSV `Amount` of
+`50` with a `Fee` of `0.00`.
+
+**PDF statements** — a transaction is its row plus the description-column
+lines below it (amounts in another currency are skipped):
+
+- `NAME` (payee): not written.
+- `MEMO`: the row's description, followed by ` | ` and the detail lines joined
+  with ` | ` when there are any.
+- `FITID`: `<date>` is the booking date at midnight (`2025-01-05T00:00:00`),
+  `<amount>` the line's amount, `<text>` the memo.
+
+**CSV exports** — one row gives one line, or two when it carries a fee:
+
+- Transaction line: `NAME` is the `Description` column, stripped (an empty
+  one writes no `NAME` element); no `MEMO`.
+  `FITID` hashes the `Completed Date` timestamp, the amount *net of the fee*
+  (`Amount − Fee`) and the description.
+- Fee line (rows with a fee and a non-zero `Amount`): `NAME` `Revolut`, `MEMO`
+  `Fee for <description>` (or `Fee` without a description), `FITID` the
+  transaction line's ID followed by `-fee`.
+- Fee-only rows (`Amount` 0, fee non-zero): a single line, `NAME` the
+  description, no `MEMO`, `FITID` hashing the timestamp, `−Fee` and the
+  description.
+
 ## Caveats
 
 **CSV exports do not include sub-account data.** The Revolut CSV export

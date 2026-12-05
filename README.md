@@ -62,6 +62,15 @@ The parser handles multi-page statements, multiple date-range sections within
 one PDF, continuation/detail lines, multi-currency filtering (only EUR amounts
 are extracted), and sub-account sections (pockets and savings).
 
+The statement period (`DTSTART`/`DTEND`) is the one printed in the section
+heading of the selected account (`… transactions from <date> to <date>`),
+not the dates of its first and last transaction: a month whose first
+payment is on the 5th still starts on the 1st, and a period without
+transactions still has its dates (ofxstatement's OFX writer currently
+leaves out the transaction list, and with it the dates, when a statement
+has no lines). For an owner (`account = Alice`) it spans
+all of that owner's sections; repeated headings of one section widen it.
+
 
 ### Transaction types (PDF)
 
@@ -213,6 +222,10 @@ only contains the main account holder's transactions (`Current` and
 `Deposit`). Sub-account holders (e.g. family members added via Revolut
 \<18 or Revolut Plus/Premium) and their pockets appear only in the PDF
 statement. If you need sub-account transactions, use the PDF export.
+
+**CSV exports carry no statement period.** The period of a converted CSV
+is the date of its first and last transaction; use the PDF when the exact
+period matters.
 
 **Transaction type mappings** marked ○ in the tables above have been added on
 a best-effort basis. They have not been verified against real statements.

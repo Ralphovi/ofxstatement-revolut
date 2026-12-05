@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `MEMO_FORMAT_VERSION` (currently 1): the payee/memo format is documented
+  in the README, logged with the plugin version, and pinned by golden tests,
+  so a change to it is always a deliberate, versioned one.
+
 ## [0.5.0] - 2026-05-09
 
 ### Added

@@ -2186,3 +2186,165 @@ class TestCSVParser:
 
         assert type(csv_parser).__name__ == "RevolutCSVParser"
         assert type(pdf_parser).__name__ == "RevolutPDFParser"
+
+
+# ── Memo format is pinned (#22) ────────────────────────────────────────────────
+#
+# A change to how payee or memo are built changes what a consumer sees for an
+# already-imported line (and, through the memo, every FITID). If one of these
+# tests fails, the change is deliberate only with MEMO_FORMAT_VERSION bumped,
+# the README section updated and the expected values below replaced.
+
+
+def _make_detail_pdf() -> str:
+    """A PDF whose transaction has detail lines, one of them a foreign amount."""
+    pdf = FPDF()
+    pdf.add_font("dejavu", "", _FONT_PATH)
+    pdf.add_page()
+    pdf.set_font("dejavu", size=16)
+    pdf.text(140, 15, "EUR Statement")
+    pdf.set_font("dejavu", size=10)
+    pdf.text(10, 23, "IBAN DE89370400440532013000")
+    pdf.set_font("dejavu", size=12)
+    pdf.text(10, 33, "Account transactions from January 1, 2025 to January 31, 2025")
+    pdf.set_font("dejavu", size=10)
+    y = 41.0
+    for x, label in (
+        (_X_DATE, "Date"),
+        (_X_DESC, "Description"),
+        (_X_MONEY_OUT, "Money out"),
+        (_X_MONEY_IN, "Money in"),
+        (_X_BALANCE, "Balance"),
+    ):
+        pdf.text(x, y, label)
+    y += 6
+    pdf.text(_X_DATE, y, "Jan 5, 2025")
+    pdf.text(_X_DESC, y, "Online Store")
+    pdf.text(_X_MONEY_OUT, y, "€29.90")
+    pdf.text(_X_BALANCE, y, "€970.10")
+    for detail in ("To: Example Shop GmbH, Berlin", "$32.50", "Card: 1234******5678"):
+        y += 5
+        pdf.text(_X_DESC, y, detail)
+    pdf.text(10, y + 8, "Report lost or stolen card")
+    fd, path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    pdf.output(path)
+    return path
+
+
+PDF_GOLDEN = [
+    (None, "Coffee Shop", "eaf88b6e2cd1a818"),
+    (None, "Salary", "b0a3534b3911d218"),
+    (
+        None,
+        "Online Store | To: Example Shop GmbH, Berlin | Card: 1234******5678",
+        "afe1bc3bf5f5413e",
+    ),
+]
+
+CSV_GOLDEN = [
+    ("Merchant", None, "b06dc4f69d374b7d"),
+    ("Revolut", "Fee for Merchant", "b06dc4f69d374b7d-fee"),
+    ("Premium plan fee", None, "cabbef91644a5f0d"),
+    ("Top-up by *1234", None, "3c19e9be37697095"),
+    ("", None, "b5c3a4914a86cfa5"),
+    ("Revolut", "Fee", "b5c3a4914a86cfa5-fee"),
+]
+
+
+class TestMemoFormat:
+    def test_memo_format_version(self) -> None:
+        from ofxstatement_revolut import MEMO_FORMAT_VERSION
+
+        assert MEMO_FORMAT_VERSION == 1
+
+    def test_pdf_memo_format_is_pinned(self) -> None:
+        paths = [
+            _make_pdf(
+                [
+                    ("Jan 5, 2025", "Coffee Shop", "€3.50", None, "€996.50"),
+                    ("Jan 8, 2025", "Salary", None, "€1,500.00", "€2,496.50"),
+                ]
+            ),
+            _make_detail_pdf(),
+        ]
+        try:
+            lines = [
+                sl
+                for path in paths
+                for sl in RevolutPlugin(UI(), {}).get_parser(path).parse().lines
+            ]
+        finally:
+            for path in paths:
+                os.unlink(path)
+        assert [(sl.payee, sl.memo, sl.id) for sl in lines] == PDF_GOLDEN
+
+    def test_csv_memo_format_is_pinned(self) -> None:
+        path = _make_csv(
+            [
+                (
+                    "Card Payment",
+                    "Current",
+                    "2025-01-01 10:00:00",
+                    "2025-01-02 11:00:00",
+                    "Merchant",
+                    "-10.00",
+                    "0.50",
+                    "EUR",
+                    "COMPLETED",
+                    "89.50",
+                ),
+                (
+                    "Fee",
+                    "Current",
+                    "2025-01-03 09:00:00",
+                    "2025-01-03 09:00:00",
+                    "Premium plan fee",
+                    "0.00",
+                    "7.99",
+                    "EUR",
+                    "COMPLETED",
+                    "81.51",
+                ),
+                (
+                    "Topup",
+                    "Current",
+                    "2025-01-04 09:00:00",
+                    "2025-01-04 09:00:00",
+                    "Top-up by *1234",
+                    "50",
+                    "0.00",
+                    "EUR",
+                    "COMPLETED",
+                    "131.51",
+                ),
+                (
+                    "Transfer",
+                    "Current",
+                    "2025-01-05 09:00:00",
+                    "2025-01-05 09:00:00",
+                    "",
+                    "-20.00",
+                    "1.00",
+                    "EUR",
+                    "COMPLETED",
+                    "110.51",
+                ),
+            ]
+        )
+        try:
+            lines = RevolutPlugin(UI(), {}).get_parser(path).parse().lines
+        finally:
+            os.unlink(path)
+        assert [(sl.payee, sl.memo, sl.id) for sl in lines] == CSV_GOLDEN
+
+    def test_version_log_names_the_memo_format(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = _make_pdf([("Jan 5, 2025", "Coffee", "€5.00", None, "€995.00")])
+        try:
+            with caplog.at_level("INFO", logger="ofxstatement_revolut.pdf_parser"):
+                RevolutPlugin(UI(), {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert "(memo format 1)" in caplog.records[0].getMessage()

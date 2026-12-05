@@ -292,12 +292,21 @@ Every statement is written with its own account identity (`BANKID` +
 `ACCTID`), so a consumer never sees two sub-accounts as one account and
 never gets a statement without one:
 
-- **BANKID** is the configured `bank_id` (used as written), else the BIC
-  printed in the PDF's account details (the `BIC` field in the column of
-  the `IBAN` or `Sort Code` field), in its 8-character form
-  (`REVOLT21XXX` → `REVOLT21`) so equal BICs give one identity. OFX allows
-  at most 9 characters; a longer value (a BIC with a branch code) fails the
-  conversion and asks for a shorter `bank_id`.
+- **BANKID** is the configured `bank_id` (used as written), else, for a
+  PDF:
+  - the BIC printed in the account details (the `BIC` field in the column
+    of the `IBAN` field, its value inline or in an aligned value column as
+    on joint-account statements), in its 8-character form
+    (`REVOLT21XXX` → `REVOLT21`) so equal BICs give one identity;
+  - for a GBP statement identified by its UK details, the sort code (the
+    OFX `BANKID` of a UK bank account; that block prints no BIC). UK
+    details that are printed but cannot be read fail the conversion instead
+    of falling back to the IBAN block, which is another account.
+
+  OFX allows at most 9 characters; a longer value (a BIC with a branch code)
+  fails the conversion and asks for a shorter `bank_id`. Statements that
+  print no account details (some savings and dormant-currency statements)
+  need `account_id` and `bank_id` configured.
 - **ACCTID** is the configured `account_id`, else, for a PDF:
   - `account = Current`: the statement's IBAN (for GBP the UK sort code and
     account number, `GB-<sort-code>-<account-number>`);

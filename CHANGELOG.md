@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Every statement has its own account identity.** `BANKID` is the BIC
   printed on the PDF (or the new `bank_id` setting) instead of the literal
-  `Revolut`. Without a configured `account_id`, the main account is
+  `Revolut`; for a GBP statement identified by its UK details, the sort
+  code. Without a configured `account_id`, the main account is
   identified by its IBAN and every other sub-account (`Deposit`, a shared
   owner) by a short ID derived from it, so sub-accounts no longer share one
   identity. A statement whose identity cannot be established — no IBAN, no

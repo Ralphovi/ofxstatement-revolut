@@ -910,6 +910,13 @@ class RevolutPDFParser(AbstractStatementParser):
         self._money_out_x = _DEFAULT_MONEY_OUT_X
         self._money_in_x = _DEFAULT_MONEY_IN_X
         self._balance_x = _DEFAULT_BALANCE_X
+        # Statement period per section, from the section headings
+        # ("<section> transactions from <date> to <date>"):
+        # (section, owner) -> (start, end), owner lower-cased or None.
+        self._periods: dict[tuple[str, str | None], tuple[datetime, datetime]] = {}
+        # Sections with a heading whose period could not be read: their
+        # period is unknown, so it is not taken from the other headings.
+        self._unreadable_periods: set[tuple[str, str | None]] = set()
         # Diagnostic counters populated by _extract_all_transactions.
         self._n_pages = 0
         self._sections_seen = 0
@@ -951,6 +958,9 @@ class RevolutPDFParser(AbstractStatementParser):
 
         statement.bank_id = self._statement_bank_id()
         filtered = self._filter_transactions(raw_transactions)
+        # The account's own rows before any exclusion: the last one carries
+        # the bank's closing balance.
+        selected = filtered
         if self.exclude_internal_pocket_transfers:
             before = len(filtered)
             filtered = [
@@ -977,12 +987,43 @@ class RevolutPDFParser(AbstractStatementParser):
 
         statement.account_id = self._statement_account_id()
 
-        if statement.lines:
+        # The statement period is the one printed in the section headings,
+        # not the first and last line: a month whose first payment is on
+        # the 5th still starts on the 1st, and an empty period has dates.
+        period = self._selected_period()
+        if period is not None:
+            # Never narrower than the lines it contains.
+            dates = [line.date for line in statement.lines if line.date]
+            statement.start_date = min([period[0], *dates])
+            statement.end_date = max([period[1], *dates])
+        elif statement.lines:
+            logger.warning(
+                "No statement period found in the section headings; "
+                "using the first and last transaction dates"
+            )
             statement.start_date = statement.lines[0].date
             statement.end_date = statement.lines[-1].date
+
+        if statement.lines:
             # Derive balances from first and last transaction
             cur = self.currency
-            if filtered[0].balance:
+            # With rows excluded the kept lines no longer add up from the
+            # bank's opening balance: only its closing balance is written
+            # (from the last row before the exclusion, and the period ends no
+            # earlier than that row), and no opening balance is claimed.
+            excluded = len(filtered) != len(selected)
+            closing: _RawTransaction | None = selected[-1]
+            if excluded:
+                logger.info("Rows were excluded: no opening balance written")
+                closing = self._closing_row_after_exclusion(selected, filtered)
+                if closing is None:
+                    # As before: the last kept row's balance.
+                    closing = filtered[-1]
+                else:
+                    last_date = _parse_date(closing.date_str)
+                    if statement.end_date is None or statement.end_date < last_date:
+                        statement.end_date = last_date
+            elif filtered[0].balance:
                 first_amount = (
                     -_parse_amount(filtered[0].money_out)
                     if filtered[0].money_out
@@ -996,8 +1037,8 @@ class RevolutPDFParser(AbstractStatementParser):
                 )
                 first_balance = _parse_amount(filtered[0].balance)
                 statement.start_balance = first_balance - first_amount
-            if filtered[-1].balance:
-                statement.end_balance = _parse_amount(filtered[-1].balance)
+            if closing is not None and closing.balance:
+                statement.end_balance = _parse_amount(closing.balance)
             logger.info(
                 "Statement: %s to %s, %d lines, start_balance=%s, end_balance=%s",
                 (
@@ -1014,6 +1055,73 @@ class RevolutPDFParser(AbstractStatementParser):
             logger.warning("No transactions found for account=%r", self.account_filter)
 
         return statement
+
+    @staticmethod
+    def _closing_row_after_exclusion(
+        selected: list[_RawTransaction], kept: list[_RawTransaction]
+    ) -> _RawTransaction | None:
+        """The row whose balance closes a statement that lost rows, or None.
+
+        The last row before the exclusion in the same ledger (section and
+        owner) as the last kept row, if its date and balance are readable;
+        otherwise None.
+        """
+
+        def ledger(r: _RawTransaction) -> tuple[str, str | None]:
+            return r.section, r.owner.lower() if r.owner else None
+
+        last = next(r for r in reversed(selected) if ledger(r) == ledger(kept[-1]))
+        try:
+            _parse_date(last.date_str)
+            _parse_amount(last.balance or "")
+        except (ValueError, ArithmeticError):
+            logger.warning(
+                "Unreadable date or balance on the last excluded row (%r, %r)",
+                last.date_str,
+                last.balance,
+            )
+            return None
+        return last
+
+    def _record_period(
+        self, section: str, owner: str | None, start: str, end: str
+    ) -> None:
+        """Record the period of a section heading (widened on repeats)."""
+        key = (section, owner.lower() if owner else None)
+        try:
+            period = (_parse_date(start), _parse_date(end))
+        except ValueError:
+            period = None
+        if period is None or period[0] > period[1]:
+            logger.warning("Unreadable section period %r to %r", start, end)
+            self._unreadable_periods.add(key)
+            return
+        if key in self._periods:
+            old = self._periods[key]
+            period = (min(old[0], period[0]), max(old[1], period[1]))
+        self._periods[key] = period
+
+    def _selected_period(self) -> tuple[datetime, datetime] | None:
+        """The period of the sections the account setting selects.
+
+        The same selection as _filter_transactions: "Current" and "Deposit"
+        are the holder's own section; an owner name covers all of that
+        owner's sections, so its period spans them.
+        """
+        acct = self.account_filter.lower()
+        if acct in ("current", "deposit"):
+            section = "Deposit" if acct == "deposit" else "Account"
+            keys: list[tuple[str, str | None]] = [(section, None)]
+        else:
+            keys = [
+                k for k in (*self._periods, *self._unreadable_periods) if k[1] == acct
+            ]
+        if any(k in self._unreadable_periods for k in keys):
+            return None
+        spans = [self._periods[k] for k in keys if k in self._periods]
+        if not spans:
+            return None
+        return min(p[0] for p in spans), max(p[1] for p in spans)
 
     def _filter_transactions(
         self, raw_transactions: list[_RawTransaction]
@@ -1052,6 +1160,8 @@ class RevolutPDFParser(AbstractStatementParser):
         in_table = False
         self._sections_seen = 0
         self._header_rows_seen = 0
+        self._periods = {}
+        self._unreadable_periods = set()
 
         with pdfplumber.open(self.filename) as pdf:
             self._n_pages = len(pdf.pages)
@@ -1101,6 +1211,9 @@ class RevolutPDFParser(AbstractStatementParser):
                         current_section = _canonical_section(m.group(2))
                         in_table = False
                         self._sections_seen += 1
+                        self._record_period(
+                            current_section, current_owner, m.group(3), m.group(4)
+                        )
                         logger.debug(
                             "  Page %d: section=%r owner=%r (%s to %s)",
                             page_num,

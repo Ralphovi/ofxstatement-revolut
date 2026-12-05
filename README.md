@@ -62,6 +62,27 @@ The parser handles multi-page statements, multiple date-range sections within
 one PDF, continuation/detail lines, multi-currency filtering (only EUR amounts
 are extracted), and sub-account sections (pockets and savings).
 
+Two further layouts are recognised:
+
+- **Summary-only statements.** A statement of a period without
+  transactions has no transaction table, only the "Balance summary". It is
+  read and checked (the selected product's row: `account = Current` takes
+  the `Account (…)` row, `account = Deposit` the `Deposit` row; money in or
+  out means transactions exist that were not found), but **not converted**:
+  ofxstatement writes no statement without transactions, so the file would
+  carry neither the account nor its balances. The conversion stops with
+  `RevolutNoTransactionsError` ("no transactions in its period") instead
+  of writing an empty file.
+- **Savings statements** ("Savings Statement", one savings account). Their
+  table has an interest-rate column and puts *Money in* before *Money
+  out*; dates and descriptions wrap over several lines. Every row belongs
+  to the one account, so `account` does not filter them. They print no
+  IBAN or BIC, so `account_id` and `bank_id` must be configured.
+
+A summary-only statement is checked against the same account identity
+as one with transactions; one without an IBAN (foreign-currency accounts)
+needs `account_id` and `bank_id` configured.
+
 The statement period (`DTSTART`/`DTEND`) is the one printed in the section
 heading of the selected account (`… transactions from <date> to <date>`),
 not the dates of its first and last transaction: a month whose first

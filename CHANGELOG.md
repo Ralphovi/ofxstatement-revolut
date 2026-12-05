@@ -34,6 +34,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closing balance is the account's balance after its last row (excluded or
   not) and the period ends no earlier than that row; no opening balance is
   set, since the kept lines no longer add up from the one Revolut printed.
+- **Summary-only PDF statements** (a period without transactions) are
+  recognised: instead of "Could not recognise any transaction table" they
+  stop with `RevolutNoTransactionsError` ("no transactions in its period"),
+  after their balance summary and account identity are checked.
+  ofxstatement writes no statement without transactions, so nothing is
+  converted rather than an OFX without the account and its balances.
+- **Savings statements** ("Savings Statement") are parsed: Money in/out
+  columns are matched by label (their order differs), wrapped dates and
+  descriptions are joined, and the interest-rate column is ignored. They
+  print no IBAN or BIC, so `account_id` and `bank_id` must be configured.
 
 ## [0.5.0] - 2026-05-09
 

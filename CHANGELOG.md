@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
 ### Added
 - `MEMO_FORMAT_VERSION` (currently 1): the payee/memo format is documented
   in the README, logged with the plugin version, and pinned by golden tests,
@@ -269,7 +271,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 16 tests using synthetic PDF / CSV fixtures (no real-statement dependency).
 - GPLv3 license headers on all source files.
 
-[Unreleased]: https://github.com/eduralph/ofxstatement-revolut/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Ralphovi/ofxstatement-revolut/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Ralphovi/ofxstatement-revolut/releases/tag/v0.6.0
 [0.2.1]: https://github.com/eduralph/ofxstatement-revolut/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/eduralph/ofxstatement-revolut/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/eduralph/ofxstatement-revolut/releases/tag/v0.1.0

@@ -31,6 +31,9 @@ class RevolutPlugin(Plugin):
         # the CSV parser errors out on multi-currency files with no filter.
         currency = self.settings.get("currency")
         account_id = self.settings.get("account_id", "")
+        # BANKID: the configured value, else the BIC printed on a PDF
+        # statement; a CSV export carries no BIC and needs the setting.
+        bank_id = self.settings.get("bank_id", "")
         # Drop "(To|From) <CCY> <pocket>" rows that represent transfers
         # between an account and one of its own savings pockets, so that
         # importing both the main-account and the pocket OFX into
@@ -48,6 +51,7 @@ class RevolutPlugin(Plugin):
                 currency,
                 account_id,
                 exclude_internal_pocket_transfers=exclude_internal_pocket_transfers,
+                bank_id=bank_id,
             )
         return RevolutCSVParser(
             filename,
@@ -55,6 +59,7 @@ class RevolutPlugin(Plugin):
             currency,
             account_id,
             exclude_internal_pocket_transfers=exclude_internal_pocket_transfers,
+            bank_id=bank_id,
         )
 
 

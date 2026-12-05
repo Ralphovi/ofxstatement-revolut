@@ -28,6 +28,7 @@ from ofxstatement.statement import Statement, StatementLine
 
 from ofxstatement_revolut import (
     MEMO_FORMAT_VERSION,
+    check_bank_id,
     is_internal_pocket_transfer,
     plugin_version,
 )
@@ -315,9 +316,11 @@ class RevolutCSVParser(AbstractStatementParser):
         currency: str | None = None,
         account_id: str = "",
         exclude_internal_pocket_transfers: bool = False,
+        bank_id: str = "",
     ):
         self.filename = filename
         self.account_filter = account
+        self.bank_id = bank_id
         # `None` means "auto-detect from the CSV's Currency column".
         # When set, it acts as an explicit filter — rows in other
         # currencies are dropped (with a warning if the chosen currency
@@ -339,9 +342,25 @@ class RevolutCSVParser(AbstractStatementParser):
             MEMO_FORMAT_VERSION,
         )
         logger.info("Parsing CSV %s", self.filename)
+        # A CSV export names neither the account nor the bank: both come from
+        # the configuration, and a statement without them is not written.
+        missing = [
+            name
+            for name, value in (
+                ("account_id", self.account_id),
+                ("bank_id", self.bank_id),
+            )
+            if not value
+        ]
+        if missing:
+            raise ParseError(
+                0,
+                f"{self.filename!r}: a CSV export carries no account identity; "
+                f"set {' and '.join(missing)} in the plugin configuration.",
+            )
         statement = Statement()
         statement.account_id = self.account_id
-        statement.bank_id = "Revolut"
+        statement.bank_id = check_bank_id(self.bank_id, self.filename)
 
         # `utf-8-sig` strips a leading BOM if present; some Revolut exports
         # have been seen in the wild with one and a literal "\ufeffType" in

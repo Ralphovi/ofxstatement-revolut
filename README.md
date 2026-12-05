@@ -43,16 +43,13 @@ Currencies with a well-known symbol are written in PDFs as `<symbol><amount>`
 | Currency | Format     | Account ID                          |
 |----------|------------|-------------------------------------|
 | EUR      | `€100.00`  | IBAN                                |
-| USD      | `$100.00`  | (empty — set `account_id` manually) |
+| USD      | `$100.00`  | IBAN if printed, else set `account_id` |
 | GBP      | `£100.00`  | `GB-<sort-code>-<account-number>`   |
-| JPY      | `¥100`     | (empty)                             |
-| INR      | `₹100.00`  | (empty)                             |
-| TRY      | `100.00 TRY` | (empty)                           |
-| Other    | `100.00 XXX` (3-letter code) | (empty)           |
+| Other    | `100.00 XXX` (3-letter code) | IBAN if printed, else set `account_id` |
 
-For currencies where Revolut doesn't provide a currency-specific account
-identifier (no IBAN, no Sort Code), leave `account_id` in configuration
-or set it manually per-currency.
+A statement without a printed IBAN (or UK sort code and account number)
+fails the conversion unless `account_id` is configured — see
+[Account identity](#account-identity).
 
 
 ### PDF format
@@ -269,20 +266,38 @@ Single file (PDF or CSV — detected by extension):
 
 ```
 ofxstatement convert -t revolut statement.pdf statement.ofx
-ofxstatement convert -t revolut statement.csv statement.ofx
 ```
 
 Multiple files:
 
 ```bash
-for f in *.pdf *.csv; do
+for f in *.pdf; do
     ofxstatement convert -t revolut "$f" "${f%.*}.ofx"
+done
+for f in *.csv; do
+    ofxstatement convert -t revolut-csv "$f" "${f%.*}.ofx"
 done
 ```
 
-The output file uses your IBAN as the account ID (extracted from the PDF
-header, or set manually via configuration), so GnuCash will automatically
-associate it with the correct account on re-import.
+Every CSV converted with one configuration section gets that section's
+identity: batch only the exports of one account and currency per section.
+
+A PDF statement identifies its account itself (IBAN and BIC); a CSV export
+does not, so converting one needs `account_id` and `bank_id` in the
+configuration section, e.g.:
+
+```ini
+[revolut-csv]
+plugin = revolut
+account_id = DE89370400440532013000
+bank_id = REVOLT21
+```
+
+```
+ofxstatement convert -t revolut-csv statement.csv statement.ofx
+```
+
+See [Account identity](#account-identity).
 
 
 ## Configuration
@@ -301,12 +316,54 @@ account_id = DE89370400440532013000
 |---|---|---|
 | `account` | `Current` | Account section to import: `Current`, `Deposit`, or a sub-account owner name (e.g. `Alice`). Case-insensitive. |
 | `currency` | *(auto-detected)* | Statement currency. PDFs read it from the header (falling back to `EUR`); CSVs adopt the file's only currency, or require an explicit value when the CSV is mixed-currency. Setting this also acts as a filter — rows in other currencies are dropped. |
-| `account_id` | *(empty)* | Account identifier (e.g. IBAN). Auto-detected from the PDF header if not set. |
+| `account_id` | *(derived)* | ACCTID. PDF: the statement's IBAN for `Current`, an ID derived from it for any other `account` (see [Account identity](#account-identity)). CSV: required. |
+| `bank_id` | *(the PDF's BIC)* | BANKID. PDF: the BIC printed on the statement. CSV: required. |
 | `exclude_internal_pocket_transfers` | `false` | Drop rows whose Description matches `(To\|From) <CCY> <pocket name>` (transfers between an account and one of its own savings pockets). See [Multi-account exports](#multi-account-exports) for when to enable this. |
 
 Sub-account selection (`account = Alice`) returns all of that person's
 transactions across their current account, pockets, and savings sections.
 This only works with PDF statements — see [Caveats](#caveats).
+
+### Account identity
+
+Every statement is written with its own account identity (`BANKID` +
+`ACCTID`), so a consumer never sees two sub-accounts as one account and
+never gets a statement without one:
+
+- **BANKID** is the configured `bank_id` (used as written), else, for a
+  PDF:
+  - the BIC printed in the account details (the `BIC` field in the column
+    of the `IBAN` field, its value inline or in an aligned value column as
+    on joint-account statements), in its 8-character form
+    (`REVOLT21XXX` → `REVOLT21`) so equal BICs give one identity;
+  - for a GBP statement identified by its UK details, the sort code (the
+    OFX `BANKID` of a UK bank account; that block prints no BIC). UK
+    details that are printed but cannot be read fail the conversion instead
+    of falling back to the IBAN block, which is another account.
+
+  OFX allows at most 9 characters; a longer value (a BIC with a branch code)
+  fails the conversion and asks for a shorter `bank_id`. Statements that
+  print no account details (some savings and dormant-currency statements)
+  need `account_id` and `bank_id` configured.
+- **ACCTID** is the configured `account_id`, else, for a PDF:
+  - `account = Current`: the statement's IBAN (for GBP the UK sort code and
+    account number, `GB-<sort-code>-<account-number>`);
+  - any other `account` (`Deposit`, an owner such as `Alice`): a short ID
+    derived from it — the IBAN's country code followed by 16 hex digits of
+    the SHA-256 of `<IBAN>|deposit` or `<IBAN>|owner:<name>` (name
+    lower-cased), e.g. `DE1DBE77E552BBA715`. It is stable as long as the
+    IBAN and the owner's name on the statement stay the same; set
+    `account_id` to pin a different one.
+- A CSV export names neither account nor bank: `account_id` and `bank_id`
+  must be configured.
+- The statement currency is not part of the identity: the EUR and USD
+  statements of one (sub-)account share it, as they share the IBAN, and are
+  told apart by their currency (`CURDEF`). An importer that maps one
+  identity to one ledger account (GnuCash does) needs a configuration
+  section per currency with its own `account_id` to keep separate ledgers.
+
+If an identity cannot be established, the conversion fails with the setting
+to add instead of writing an empty `ACCTID` or a placeholder `BANKID`.
 
 Enable debug logging to see exactly how the parser processes each line:
 
@@ -324,22 +381,22 @@ deposit. To import them separately, define one config section per
 account and run the converter once per section against the same PDF:
 
 ```ini
-# Your main current account
+# Your main current account (ACCTID: the statement's IBAN)
 [revolut]
 plugin = revolut
 account = Current
-account_id = DE89370400440532013000
 exclude_internal_pocket_transfers = true
 
 # Your own savings / deposit pockets ("Savings", "Shared Savings", …)
+# (ACCTID: derived from the IBAN, see "Account identity")
 [revolut-deposit]
 plugin = revolut
 account = Deposit
-account_id = revolut-eduard-deposit
 exclude_internal_pocket_transfers = true
 
 # A sub-account holder, e.g. "Alice" — bundles her current account,
-# pockets, and deposit transactions into one OFX
+# pockets, and deposit transactions into one OFX (ACCTID: derived, or
+# pinned with account_id)
 [revolut-alice]
 plugin = revolut
 account = Alice

@@ -27,6 +27,7 @@ from ofxstatement.parser import AbstractStatementParser
 from ofxstatement.statement import Statement, StatementLine
 
 from ofxstatement_revolut import (
+    MEMO_FORMAT_VERSION,
     check_bank_id,
     is_internal_pocket_transfer,
     plugin_version,
@@ -335,7 +336,11 @@ class RevolutCSVParser(AbstractStatementParser):
         # Version line first so the user reading the convert output can
         # confirm which install of the plugin actually ran (helps when
         # several checkouts / pip / pipx installs coexist).
-        logger.info("ofxstatement-revolut version %s", plugin_version())
+        logger.info(
+            "ofxstatement-revolut version %s (memo format %d)",
+            plugin_version(),
+            MEMO_FORMAT_VERSION,
+        )
         logger.info("Parsing CSV %s", self.filename)
         # A CSV export names neither the account nor the bank: both come from
         # the configuration, and a statement without them is not written.

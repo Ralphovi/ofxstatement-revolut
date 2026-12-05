@@ -26,6 +26,7 @@ from ofxstatement_revolut.csv_parser import (
 from ofxstatement_revolut.pdf_parser import (
     _CURRENCY_RE,
     _SECTION_RE,
+    RevolutNoTransactionsError,
     RevolutPDFFormatError,
     RevolutPDFParser,
     _canonical_section,
@@ -3040,6 +3041,7 @@ def _make_savings_pdf(
     pages: list[list[_SavingsRow]],
     split_header: bool = False,
     drop_header_on: int | None = None,
+    cover_lines: list[str] | None = None,
 ) -> str:
     """A "Savings Statement": one account, one table, wrapped cells.
 
@@ -3063,6 +3065,11 @@ def _make_savings_pdf(
             y += 10
             first = False
         header = page_no != drop_header_on
+        if page_no == 0:
+            # Lines of a first page before (or instead of) the table.
+            for text in cover_lines or []:
+                pdf.text(15, y, text)
+                y += 6
         if header:
             pdf.text(115, y - 2, "Interest")
             pdf.text(15, y, "Date")
@@ -3105,6 +3112,14 @@ def _make_savings_pdf(
     return _save(pdf)
 
 
+def _summary_statement(settings: dict[str, str], path: str) -> Statement:
+    """The statement a summary-only PDF was read into (conversion stops)."""
+    parser = RevolutPlugin(UI(), settings).get_parser(path)
+    with pytest.raises(RevolutNoTransactionsError, match="no transactions") as exc:
+        parser.parse()
+    return exc.value.statement
+
+
 class TestSummaryOnlyPDF:
     @pytest.mark.parametrize(
         ("account", "opening", "closing"),
@@ -3121,7 +3136,7 @@ class TestSummaryOnlyPDF:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {"account": account}).get_parser(path).parse()
+            stmt = _summary_statement({"account": account}, path)
         finally:
             os.unlink(path)
         assert stmt.lines == []
@@ -3141,7 +3156,7 @@ class TestSummaryOnlyPDF:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {"account": account}).get_parser(path).parse()
+            stmt = _summary_statement({"account": account}, path)
         finally:
             os.unlink(path)
         assert stmt.bank_id == "TESTDE2X"
@@ -3164,7 +3179,7 @@ class TestSummaryOnlyPDF:
             with pytest.raises(ParseError, match="set account_id"):
                 RevolutPlugin(UI(), {"bank_id": "TESTDE2X"}).get_parser(path).parse()
             settings = {"account_id": "TRY-1", "bank_id": "TESTDE2X"}
-            stmt = RevolutPlugin(UI(), settings).get_parser(path).parse()
+            stmt = _summary_statement(settings, path)
         finally:
             os.unlink(path)
         assert (stmt.bank_id, stmt.account_id) == ("TESTDE2X", "TRY-1")
@@ -3184,7 +3199,7 @@ class TestSummaryOnlyPDF:
             currency="TRY",
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = _summary_statement({}, path)
         finally:
             os.unlink(path)
         assert stmt.lines == []
@@ -3473,6 +3488,34 @@ class TestSavingsStatementPDF:
         finally:
             os.unlink(path)
 
+    def test_first_page_without_header_and_wrapped_dates_fails(self) -> None:
+        # "Jan 15," above the amount line and "2025" below it: no line holds
+        # both a full date and an amount.
+        wrapped = [r for r in _SAVINGS_PAGE2 if len(r[0]) > 1]
+        assert wrapped
+        path = _make_savings_pdf([wrapped, _SAVINGS_PAGE1], drop_header_on=0)
+        try:
+            parser = RevolutPlugin(UI(), {}).get_parser(path)
+            with pytest.raises(RevolutPDFFormatError, match="no recognisable header"):
+                parser.parse()
+        finally:
+            os.unlink(path)
+
+    def test_cover_page_period_and_balance_are_not_rows(self) -> None:
+        # A first page without the table: a printed period (full dates) and
+        # a balance on a separate line; the rows follow on the next page.
+        path = _make_savings_pdf(
+            [[], _SAVINGS_PAGE1],
+            drop_header_on=0,
+            cover_lines=["Jan 1, 2025 – Mar 31, 2025", "Closing balance €520.00"],
+        )
+        try:
+            settings = {"account_id": "SAVINGS-1", "bank_id": "TESTDE2X"}
+            stmt = RevolutPlugin(UI(), settings).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert len(stmt.lines) == len(_SAVINGS_PAGE1)
+
 
 class TestSummaryOnlyChecks:
     def test_missing_product_row_fails(self) -> None:
@@ -3497,7 +3540,7 @@ class TestSummaryOnlyChecks:
             ]
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = _summary_statement({}, path)
         finally:
             os.unlink(path)
         assert stmt.end_balance == Decimal("-3.20")
@@ -3511,7 +3554,7 @@ class TestSummaryOnlyChecks:
             currency="AUD",
         )
         try:
-            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = _summary_statement({}, path)
         finally:
             os.unlink(path)
         assert stmt.end_balance == Decimal("7.00")

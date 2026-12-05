@@ -2253,6 +2253,7 @@ def _parse_header_pdf(
     header: list[str | tuple[float, str]],
     currency: str = "EUR",
     settings: dict[str, str] | None = None,
+    description: str = "Coffee",
 ):
     """Parse a one-line statement whose account details are *header*."""
     symbol = {"EUR": "€", "USD": "$", "GBP": "£"}[currency]
@@ -2282,7 +2283,7 @@ def _parse_header_pdf(
     ):
         pdf.text(x, y + 14, label)
     pdf.text(_X_DATE, y + 20, "Jan 5, 2025")
-    pdf.text(_X_DESC, y + 20, "Coffee")
+    pdf.text(_X_DESC, y + 20, description)
     pdf.text(_X_MONEY_OUT, y + 20, f"{symbol}5.00")
     pdf.text(_X_BALANCE, y + 20, f"{symbol}995.00")
     fd, path = tempfile.mkstemp(suffix=".pdf")
@@ -2333,6 +2334,13 @@ class TestAccountIdentity:
 
     def test_bic_in_a_transaction_is_not_the_bank(self) -> None:
         # No BIC in the account details; a transaction named "BIC SERVICES".
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                ["IBAN DE89370400440532013000"], description="BIC SERVICES"
+            )
+
+    def test_uk_details_without_bic_take_the_sort_code(self) -> None:
+        # UK details identify the bank by the sort code.
         path = _make_pdf(
             [("Jan 5, 2025", "BIC SERVICES", "€5.00", None, "€995.00")],
             iban=None,  # type: ignore[arg-type]
@@ -2341,10 +2349,10 @@ class TestAccountIdentity:
             currency="GBP",
         )
         try:
-            with pytest.raises(ParseError, match="set bank_id"):
-                RevolutPlugin(UI(), {}).get_parser(path).parse()
+            stmt = RevolutPlugin(UI(), {}).get_parser(path).parse()
         finally:
             os.unlink(path)
+        assert stmt.bank_id == "040004"
 
     @pytest.mark.parametrize("bic", ["REVOLT21", "REVOLT21XXX", "revolt21xxx"])
     def test_equivalent_bics_give_one_bank_id(self, bic: str) -> None:
@@ -2396,7 +2404,7 @@ class TestAccountIdentity:
             ["Sort Code: 040004", "Account Number: 12345678", "BIC: REVOGB21"],
             currency="GBP",
         )
-        assert (stmt.bank_id, stmt.account_id) == ("REVOGB21", "GB-040004-12345678")
+        assert (stmt.bank_id, stmt.account_id) == ("040004", "GB-040004-12345678")
 
     def test_no_details_field_means_no_bic_read(self) -> None:
         # Without a verified IBAN/Sort Code field no BIC is guessed.
@@ -2413,51 +2421,110 @@ class TestAccountIdentity:
     def test_value_attached_to_the_label(self, header: list[str]) -> None:
         assert _parse_header_pdf(header).bank_id == "REVOLT21"  # type: ignore[arg-type]
 
-    def test_bic_aligned_with_the_sort_code_not_the_iban(self) -> None:
-        stmt = _parse_header_pdf(
-            [
-                "IBAN DE89370400440532013000",
-                (110, "Sort Code 040004"),
-                "JANE DOE",
-                (110, "Account Number 12345678"),
-                "LONDON",
-                (110, "BIC REVOGB21"),
-            ],
-            currency="GBP",
-        )
-        assert stmt.bank_id == "REVOGB21"
-
     def test_colon_as_a_separate_word(self) -> None:
         stmt = _parse_header_pdf(["IBAN : DE89370400440532013000", "BIC : REVOLT21"])
         assert stmt.bank_id == "REVOLT21"
 
-    def test_gbp_takes_the_bic_of_the_uk_details(self) -> None:
+    def test_gbp_uk_details_are_identified_by_the_sort_code(self) -> None:
+        """BANKID and ACCTID both come from the UK details, never the IBAN's."""
         stmt = _parse_header_pdf(
             [
-                "IBAN DE89370400440532013000",
-                "BIC REVOLT21",
                 (110, "Sort Code 040004"),
                 "JANE DOE",
                 (110, "Account Number 12345678"),
                 "LONDON",
-                (110, "BIC REVOGB21"),
+                "IBAN DE89370400440532013000",
+                "BIC REVOLT21",
             ],
             currency="GBP",
         )
-        assert (stmt.bank_id, stmt.account_id) == ("REVOGB21", "GB-040004-12345678")
+        assert (stmt.bank_id, stmt.account_id) == ("040004", "GB-040004-12345678")
 
-    def test_gbp_uk_block_without_bic_does_not_borrow_the_iban_blocks(self) -> None:
+    def test_blank_inline_bic_does_not_take_a_nearby_column(self) -> None:
         with pytest.raises(ParseError, match="set bank_id"):
             _parse_header_pdf(
                 [
-                    "IBAN DE89370400440532013000",
-                    "BIC REVOLT21",
-                    (110, "Sort Code 040004"),
                     "JANE DOE",
-                    (110, "Account Number 12345678"),
-                ],
+                    (110, "IBAN DE89370400440532013000"),
+                    "LONDON",
+                    (110, "BIC"),
+                    (130, "BUILDING"),
+                ]
+            )
+
+    def test_aligned_bic_after_a_wider_label(self) -> None:
+        # Values left-aligned in one column: "IBAN" leaves an inline gap
+        # (about 16pt), the narrower "BIC" a wider one (about 23pt).
+        stmt = _parse_header_pdf(
+            [
+                "JANE DOE",
+                (110, "IBAN"),
+                (124, "DE89370400440532013000"),
+                "LONDON",
+                (110, "BIC"),
+                (124, "REVOLT21"),
+            ]
+        )
+        assert stmt.bank_id == "REVOLT21"
+
+    def test_blank_sort_code_does_not_take_the_next_line(self) -> None:
+        with pytest.raises(ParseError):
+            _parse_header_pdf(
+                ["Sort Code:", "123456 HIGH STREET", "Account Number: 12345678"],
                 currency="GBP",
             )
+
+    def test_unreadable_uk_details_do_not_fall_back_to_the_iban(self) -> None:
+        header: list[str | tuple[float, str]] = [
+            "IBAN DE89370400440532013000",
+            "BIC REVOLT21",
+            "Sort Code: 04000A",
+            "Account Number: 12345678",
+        ]
+        with pytest.raises(ParseError, match="UK account details"):
+            _parse_header_pdf(header, currency="GBP")
+        stmt = _parse_header_pdf(
+            header,
+            currency="GBP",
+            settings={"account_id": "GB-UK-ACCOUNT", "bank_id": "040004"},
+        )
+        assert (stmt.bank_id, stmt.account_id) == ("040004", "GB-UK-ACCOUNT")
+
+    def test_wide_iban_anchor_takes_only_an_aligned_bic(self) -> None:
+        # An address word "IBAN" borrows an IBAN-shaped token from the next
+        # column; the inline "BUILDING" after "BIC" is not aligned with it.
+        with pytest.raises(ParseError, match="set bank_id"):
+            _parse_header_pdf(
+                [
+                    "IBAN",
+                    (35, "DE89370400440532013000"),
+                    "BIC BUILDING",
+                ]
+            )
+
+    @pytest.mark.parametrize("code", ["0400047", "040004A"])
+    def test_malformed_sort_code_is_not_truncated(self, code: str) -> None:
+        with pytest.raises(ParseError):
+            _parse_header_pdf(
+                [f"Sort Code: {code}", "Account Number: 12345678"], currency="GBP"
+            )
+
+    def test_joint_account_values_in_an_aligned_column(self) -> None:
+        """Joint-account headers print values in a column ~40pt from labels."""
+        stmt = _parse_header_pdf(
+            [
+                "JANE DOE",
+                (125, "Account"),
+                (146, "JANE DOE & JOHN DOE"),
+                "1 HIGH STREET",
+                (125, "IBAN"),
+                (146, "DE89370400440532013000"),
+                "BERLIN",
+                (125, "BIC"),
+                (146, "REVOLT21"),
+            ]
+        )
+        assert (stmt.bank_id, stmt.account_id) == ("REVOLT21", "DE89370400440532013000")
 
     def test_bic_above_the_iban(self) -> None:
         stmt = _parse_header_pdf(["BIC REVOLT21", "IBAN DE89370400440532013000"])

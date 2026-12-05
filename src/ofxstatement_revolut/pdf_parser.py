@@ -335,8 +335,12 @@ _AMOUNT_TOKEN_RE = re.compile(
 
 #: Horizontal tolerance (points) for two labels to be in one column.
 _COLUMN_TOLERANCE = 3.0
-#: Largest gap (points) between a field label and its value.
+#: Largest gap (points) between a field label and the value after it.
 _FIELD_GAP = 20.0
+#: Largest gap (points) to a value in an aligned value column: joint-account
+#: statements print the values about 40pt right of the labels. A BIC value
+#: that far is taken only if it is left-aligned with the anchor's value.
+_VALUE_COLUMN_GAP = 60.0
 
 
 def _starts_table(text: str) -> bool:
@@ -393,34 +397,54 @@ def _bic_in_details_column(words: list, block: str = "iban") -> str:
     def label(w: dict) -> str:
         return str(w["text"]).rstrip(":").casefold()
 
-    def value_after(lab: dict) -> dict | None:
+    def value_after(lab: dict, gap: float = _FIELD_GAP) -> dict | None:
         """The word directly right of *lab* on its line, if any."""
         after = [
             w
             for w in words
-            if abs(w["top"] - lab["top"]) <= 2
-            and 0 <= w["x0"] - lab["x1"] <= _FIELD_GAP
+            if abs(w["top"] - lab["top"]) <= 2 and 0 <= w["x0"] - lab["x1"] <= gap
         ]
         return min(after, key=lambda w: w["x0"]) if after else None
 
-    def verified_anchor(w: dict) -> bool:
+    def anchor_value(w: dict) -> dict | None:
+        """The value of an anchor field: inline, or in a value column."""
         if label(w) == "iban":
-            v = value_after(w)
-            return v is not None and bool(
-                re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{8,30}", str(v["text"]))
+            v = value_after(w, _VALUE_COLUMN_GAP)
+            ok = v is not None and re.fullmatch(
+                r"[A-Z]{2}\d{2}[A-Z0-9]{8,30}", str(v["text"])
             )
+            return v if ok else None
         if label(w) == "sort":
             code = value_after(w)
             v = (
-                value_after(code)
+                value_after(code, _VALUE_COLUMN_GAP)
                 if code is not None and label(code) == "code"
                 else None
             )
-            return v is not None and bool(re.fullmatch(r"\d{6}", str(v["text"])))
-        return False
+            ok = v is not None and re.fullmatch(r"\d{6}", str(v["text"]))
+            return v if ok else None
+        return None
+
+    def bic_value(lab: dict, anchor: dict, anchor_val: dict) -> dict | None:
+        """The BIC label's value: inline, or left-aligned with the anchor's value
+        (a value column; the labels differ in width). If the anchor's own value
+        is in a value column, the BIC's must be aligned with it."""
+        inline_anchor = anchor_val["x0"] - anchor["x1"] <= _FIELD_GAP
+        v = value_after(lab)
+        if v is not None and (
+            inline_anchor or abs(v["x0"] - anchor_val["x0"]) <= _COLUMN_TOLERANCE
+        ):
+            return v
+        v = value_after(lab, _VALUE_COLUMN_GAP)
+        if v is not None and abs(v["x0"] - anchor_val["x0"]) <= _COLUMN_TOLERANCE:
+            return v
+        return None
 
     # Every verified field of the block (a label may repeat in the header).
-    for anchor in (w for w in words if verified_anchor(w) and label(w) == block):
+    for anchor in (w for w in words if label(w) == block):
+        anchor_val = anchor_value(anchor)
+        if anchor_val is None:
+            continue
         labels = sorted(
             (
                 w
@@ -431,7 +455,7 @@ def _bic_in_details_column(words: list, block: str = "iban") -> str:
             key=lambda w: abs(w["top"] - anchor["top"]),
         )
         for lab in labels:
-            v = value_after(lab)
+            v = bic_value(lab, anchor, anchor_val)
             if v is not None:
                 m = _BIC_RE.match(f"BIC {v['text']}")
                 if m and m.end() == len(f"BIC {v['text']}"):
@@ -497,8 +521,9 @@ _CURRENCY_RE = re.compile(
     r"^([A-Z]{3})\s+(?:" + "|".join(re.escape(w) for w in _STATEMENT_WORDS) + r")\b.*$",
     re.MULTILINE,
 )
-_SORT_CODE_RE = re.compile(r"Sort Code[:\s]+(\d{6})")
-_ACCOUNT_NUMBER_RE = re.compile(r"Account Number[:\s]+(\d{6,})")
+# Label and value on one line ("Sort Code: 040004"), never across lines.
+_SORT_CODE_RE = re.compile(r"Sort Code[: \t]+(\d{6})(?=\s|$)")
+_ACCOUNT_NUMBER_RE = re.compile(r"Account Number[: \t]+(\d{6,})(?=\s|$)")
 
 # End-of-table marker for the "Reverted" sub-section that Revolut appends
 # at the end of some statements. It lists transactions that were charged
@@ -1295,6 +1320,14 @@ class RevolutPDFParser(AbstractStatementParser):
             if self._base_account_id:
                 logger.debug("Account ID from PDF: %s", self._base_account_id)
 
+        if not self.bank_id and self._details_block(header_text) == "sort":
+            # UK details carry no BIC; a UK account's bank is identified by
+            # its sort code (the OFX BANKID for UK banks), read from the same
+            # field as the ACCTID.
+            sc = _SORT_CODE_RE.search(header_text)
+            if sc:
+                self.bank_id = sc.group(1)
+                logger.debug("Sort code as BANKID: %s", self.bank_id)
         if not self.bank_id:
             bic = _bic_in_details_column(
                 first_page_words or [], block=self._details_block(header_text)
@@ -1346,12 +1379,17 @@ class RevolutPDFParser(AbstractStatementParser):
         The same rule as _extract_account_id: a GBP statement with UK
         coordinates is identified by them, any other by its IBAN.
         """
-        if (
-            self.currency == "GBP"
-            and _SORT_CODE_RE.search(text)
-            and _ACCOUNT_NUMBER_RE.search(text)
-        ):
-            return "sort"
+        if self.currency == "GBP" and ("Sort Code" in text or "Account Number" in text):
+            if _SORT_CODE_RE.search(text) and _ACCOUNT_NUMBER_RE.search(text):
+                return "sort"
+            # UK details that cannot be read must not fall back to the
+            # IBAN block: that is another account (the EUR one).
+            raise ParseError(
+                0,
+                f"{self.filename!r}: the UK account details (Sort Code, "
+                "Account Number) cannot be read; set account_id and bank_id "
+                "in the plugin configuration.",
+            )
         return "iban"
 
     def _extract_account_id(self, text: str) -> str:

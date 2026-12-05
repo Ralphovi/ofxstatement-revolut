@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **PDF statement period from the section heading.** `DTSTART`/`DTEND` are
+  the period printed in the selected account's section heading instead of
+  the first and last transaction date, so a statement whose first payment
+  is after the 1st still starts on the 1st and an empty period has dates.
+  CSV exports carry no period and keep the transaction dates.
+- **Balances when rows are excluded.** When
+  `exclude_internal_pocket_transfers` drops rows from the statement, the
+  closing balance is the account's balance after its last row (excluded or
+  not) and the period ends no earlier than that row; no opening balance is
+  set, since the kept lines no longer add up from the one Revolut printed.
+
 ## [0.5.0] - 2026-05-09
 
 ### Added

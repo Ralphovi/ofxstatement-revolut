@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import os
 import tempfile
+from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
@@ -25,6 +26,7 @@ from ofxstatement_revolut.pdf_parser import (
     _looks_like_header_row,
     _match_txn_type,
     _parse_date,
+    _RawTransaction,
 )
 from ofxstatement_revolut.plugin import RevolutPlugin
 
@@ -2186,3 +2188,178 @@ class TestCSVParser:
 
         assert type(csv_parser).__name__ == "RevolutCSVParser"
         assert type(pdf_parser).__name__ == "RevolutPDFParser"
+
+
+# ── Statement period (#20) ─────────────────────────────────────────────────────
+
+
+class TestStatementPeriod:
+    def _parse(self, path: str, settings: dict[str, str] | None = None):
+        try:
+            return RevolutPlugin(UI(), settings or {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+
+    def test_period_is_the_heading_not_the_first_and_last_line(self) -> None:
+        stmt = self._parse(
+            _make_pdf(
+                [
+                    ("Mar 5, 2025", "First txn", "€10.00", None, "€990.00"),
+                    ("Mar 20, 2025", "Last txn", "€5.00", None, "€985.00"),
+                ],
+                date_range=("March 1, 2025", "March 31, 2025"),
+            )
+        )
+        assert stmt.start_date == datetime(2025, 3, 1)
+        assert stmt.end_date == datetime(2025, 3, 31)
+
+    def test_balances_unchanged_without_exclusion(self) -> None:
+        stmt = self._parse(
+            _make_pdf(
+                [
+                    ("Jan 5, 2025", "Coffee", "€10.00", None, "€990.00"),
+                    ("Jan 10, 2025", "To EUR Savings", "€100.00", None, "€890.00"),
+                ]
+            )
+        )
+        assert (stmt.start_balance, stmt.end_balance) == (
+            Decimal("1000.00"),
+            Decimal("890.00"),
+        )
+        stmt.assert_valid()
+
+    def test_empty_period_has_dates(self) -> None:
+        stmt = self._parse(
+            _make_pdf([], date_range=("April 1, 2025", "April 30, 2025"))
+        )
+        assert stmt.lines == []
+        assert (stmt.start_date, stmt.end_date) == (
+            datetime(2025, 4, 1),
+            datetime(2025, 4, 30),
+        )
+
+    def test_deposit_and_owner_use_their_own_sections(self) -> None:
+        path = _make_pdf(
+            [("Jan 5, 2025", "Coffee", "€5.00", None, "€995.00")],
+            deposit_transactions=[
+                ("Jan 9, 2025", "Net Interest Paid", None, "€0.05", "€100.05")
+            ],
+            sub_accounts=[
+                (
+                    "Alice",
+                    "account",
+                    [("Jan 3, 2025", "Transfer from Bob", None, "€10.00", "€60.00")],
+                )
+            ],
+        )
+        for account in ("Deposit", "Alice"):
+            stmt = RevolutPlugin(UI(), {"account": account}).get_parser(path).parse()
+            assert (stmt.start_date, stmt.end_date) == (
+                datetime(2025, 1, 1),
+                datetime(2025, 1, 31),
+            )
+        os.unlink(path)
+
+    def test_repeated_headings_widen_and_owner_spans_its_sections(self) -> None:
+        parser = RevolutPDFParser("unused.pdf", account="alice")
+        parser._record_period("Account", "Alice", "Jan 1, 2025", "Jan 31, 2025")
+        parser._record_period("Deposit", "ALICE", "Dec 1, 2024", "Jan 15, 2025")
+        parser._record_period("Account", None, "Feb 1, 2025", "Feb 28, 2025")
+        parser._record_period("Account", None, "Mar 1, 2025", "Mar 31, 2025")
+        assert parser._selected_period() == (
+            datetime(2024, 12, 1),
+            datetime(2025, 1, 31),
+        )
+        parser.account_filter = "Current"
+        assert parser._selected_period() == (
+            datetime(2025, 2, 1),
+            datetime(2025, 3, 31),
+        )
+        parser.account_filter = "Deposit"
+        assert parser._selected_period() is None
+
+    def test_an_unreadable_heading_leaves_the_period_unknown(self) -> None:
+        parser = RevolutPDFParser("unused.pdf")
+        parser._record_period("Account", None, "Jan 1, 2025", "Jan 31, 2025")
+        parser._record_period("Account", None, "Fbr 1, 2025", "Fbr 28, 2025")
+        assert parser._selected_period() is None
+
+    def test_a_reversed_heading_is_unreadable(self) -> None:
+        parser = RevolutPDFParser("unused.pdf")
+        parser._record_period("Account", None, "Jan 31, 2025", "Jan 1, 2025")
+        assert parser._selected_period() is None
+
+    def test_closing_row_after_exclusion(self) -> None:
+        def row(date: str, section: str = "Account") -> _RawTransaction:
+            return _RawTransaction(date, "x", None, None, "€1.00", section, "Alice")
+
+        kept = [row("Jan 5, 2025")]
+        same = [*kept, row("Jan 9, 2025")]
+        other = [*kept, row("Jan 9, 2025", "Deposit")]
+        unreadable = [*kept, row("Fbr 3, 2025")]
+        closing = RevolutPDFParser._closing_row_after_exclusion
+        assert closing(same, kept) is same[-1]
+        assert closing(other, kept) is kept[-1]
+        later = [*same, row("Jan 9, 2025", "Deposit")]
+        assert closing(later, kept) is same[-1]
+        assert closing(unreadable, kept) is None
+        bad_balance = [
+            *kept,
+            _RawTransaction("Jan 9, 2025", "x", None, None, "n/a", "Account", "Alice"),
+        ]
+        assert closing(bad_balance, kept) is None
+        no_balance = [
+            *kept,
+            _RawTransaction("Jan 9, 2025", "x", None, None, None, "Account", "Alice"),
+        ]
+        assert closing(no_balance, kept) is None
+        other_case = [
+            *kept,
+            _RawTransaction(
+                "Jan 9, 2025", "x", None, None, "€2.00", "Account", "ALICE"
+            ),
+        ]
+        assert closing(other_case, kept) is other_case[-1]
+
+    def test_period_never_excludes_a_line(self) -> None:
+        stmt = self._parse(
+            _make_pdf(
+                [("Feb 2, 2025", "Late booking", "€5.00", None, "€995.00")],
+                date_range=("January 1, 2025", "January 31, 2025"),
+            )
+        )
+        assert (stmt.start_date, stmt.end_date) == (
+            datetime(2025, 1, 1),
+            datetime(2025, 2, 2),
+        )
+
+    def test_only_the_closing_balance_when_rows_are_excluded(self) -> None:
+        # The kept lines no longer add up from the bank's opening balance;
+        # the closing balance is the bank's, after the excluded transfer.
+        stmt = self._parse(
+            _make_pdf(
+                [
+                    ("Jan 5, 2025", "Coffee", "€10.00", None, "€990.00"),
+                    ("Jan 10, 2025", "To EUR Savings", "€100.00", None, "€890.00"),
+                ]
+            ),
+            {"exclude_internal_pocket_transfers": "true"},
+        )
+        assert len(stmt.lines) == 1
+        assert (stmt.start_balance, stmt.end_balance) == (None, Decimal("890.00"))
+        assert stmt.end_date == datetime(2025, 1, 31)
+        stmt.assert_valid()
+
+    def test_closing_balance_never_dated_before_its_row(self) -> None:
+        # The excluded transfer is booked after the printed period.
+        stmt = self._parse(
+            _make_pdf(
+                [
+                    ("Jan 5, 2025", "Coffee", "€10.00", None, "€990.00"),
+                    ("Feb 3, 2025", "To EUR Savings", "€100.00", None, "€890.00"),
+                ]
+            ),
+            {"exclude_internal_pocket_transfers": "true"},
+        )
+        assert stmt.end_balance == Decimal("890.00")
+        assert stmt.end_date == datetime(2025, 2, 3)

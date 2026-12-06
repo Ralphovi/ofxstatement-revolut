@@ -759,12 +759,13 @@ class RevolutPDFFormatError(ValueError):
 
 
 class RevolutNoTransactionsError(ParseError):
-    """Raised for a summary-only statement: a period without transactions.
+    """Raised for a summary-only statement whose period is not configured.
 
-    The statement is read and checked (identity, balances from the
-    "Balance summary") and kept in ``statement``, but ofxstatement's OFX
-    writer writes no statement without transactions: the file would carry
-    neither the account nor its balances, so the conversion stops instead.
+    A statement of a period without transactions prints only the "Balance
+    summary" and the date it was generated, not its period. It is read and
+    checked (identity, balances) and kept in ``statement``; with
+    ``period_start`` and ``period_end`` set it converts to a statement
+    without lines, otherwise the conversion stops with this error.
     """
 
     def __init__(self, message: str, statement: Statement) -> None:
@@ -1032,9 +1033,13 @@ class RevolutPDFParser(AbstractStatementParser):
         account_id: str = "",
         exclude_internal_pocket_transfers: bool = False,
         bank_id: str = "",
+        period: tuple[datetime, datetime] | None = None,
     ):
         self.filename = filename
         self.account_filter = account
+        # The configured statement period (period_start, period_end): needed
+        # by a summary-only statement, which prints none.
+        self.period = period
         self.bank_id = bank_id
         # The account's own ID from the statement (IBAN, or the UK sort code
         # and account number); the statement's ACCTID derives from it.
@@ -1096,13 +1101,18 @@ class RevolutPDFParser(AbstractStatementParser):
             and self._summary
         ):
             summary = self._summary_only_statement(statement)
-            raise RevolutNoTransactionsError(
-                f"{self.filename!r} has no transactions in its period (a "
-                "summary-only statement). ofxstatement writes no statement "
-                "without transactions, so its account and balances would be "
-                "lost; nothing is converted.",
-                summary,
-            )
+            if self.period is None:
+                # Revolut prints no period on it, only when it was generated;
+                # the balances belong to a period that must not be guessed.
+                raise RevolutNoTransactionsError(
+                    f"{self.filename!r} has no transactions in its period (a "
+                    "summary-only statement) and does not print the period. "
+                    "Set period_start and period_end (YYYY-MM-DD) to the "
+                    "period it was requested for, to convert it.",
+                    summary,
+                )
+            summary.start_date, summary.end_date = self.period
+            return summary
 
         # Loud-fail when the PDF has content but we recognised nothing — a
         # silent empty OFX would make the user think the statement was empty.
@@ -1156,6 +1166,25 @@ class RevolutPDFParser(AbstractStatementParser):
         # not the first and last line: a month whose first payment is on
         # the 5th still starts on the 1st, and an empty period has dates.
         period = self._selected_period()
+        # A configured period is only for summary-only statements; on one
+        # with transactions it is checked against the printed period, never
+        # used in its place.
+        if self.period is not None:
+            if period is None:
+                raise ParseError(
+                    0,
+                    f"{self.filename!r} has transactions, and its period cannot "
+                    "be read to check period_start and period_end against; "
+                    "those settings are for summary-only statements",
+                )
+            if (period[0], period[1]) != self.period:
+                raise ParseError(
+                    0,
+                    f"{self.filename!r} prints the period "
+                    f"{period[0]:%Y-%m-%d} to {period[1]:%Y-%m-%d}, but "
+                    f"period_start and period_end say "
+                    f"{self.period[0]:%Y-%m-%d} to {self.period[1]:%Y-%m-%d}",
+                )
         if period is not None:
             # Never narrower than the lines it contains.
             dates = [line.date for line in statement.lines if line.date]

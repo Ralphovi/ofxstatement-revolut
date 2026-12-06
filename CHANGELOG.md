@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `period_start` and `period_end` settings (PDF only): the statement
+  period, for a summary-only statement, which prints none. With them such
+  a statement converts to one without transactions, carrying the account,
+  its balances and the period. On a statement with transactions they are
+  only checked against its printed period, never used in its place.
+
+### Changed
+- Requires ofxstatement 0.9.4 or later, whose writer writes a statement
+  without transactions.
+- `RevolutNoTransactionsError` is raised only when a summary-only
+  statement's period is not configured; its message names the settings.
+
 ## [0.6.1] - 2026-12-06
 
 ### Changed

@@ -65,14 +65,15 @@ are extracted), and sub-account sections (pockets and savings).
 Two further layouts are recognised:
 
 - **Summary-only statements.** A statement of a period without
-  transactions has no transaction table, only the "Balance summary". It is
-  read and checked (the selected product's row: `account = Current` takes
-  the `Account (…)` row, `account = Deposit` the `Deposit` row; money in or
-  out means transactions exist that were not found), but **not converted**:
-  ofxstatement writes no statement without transactions, so the file would
-  carry neither the account nor its balances. The conversion stops with
-  `RevolutNoTransactionsError` ("no transactions in its period") instead
-  of writing an empty file.
+  transactions has no transaction table, only the "Balance summary", and
+  prints no period, only the date it was generated. It is read and checked
+  (the selected product's row: `account = Current` takes the `Account (…)`
+  row, `account = Deposit` the `Deposit` row; money in or out means
+  transactions exist that were not found). With `period_start` and
+  `period_end` set to the period it was requested for, it converts to a
+  statement without transactions: the account, its balances and the period
+  (ofxstatement 0.9.4 or later writes it). Without them the conversion stops
+  with `RevolutNoTransactionsError`, since the period is never guessed.
 - **Savings statements** ("Savings Statement", one savings account). Their
   table has an interest-rate column and puts *Money in* before *Money
   out*; dates and descriptions wrap over several lines. Every row belongs
@@ -353,6 +354,7 @@ account_id = DE89370400440532013000
 | `account_id` | *(derived)* | ACCTID. PDF: the statement's IBAN for `Current`, an ID derived from it for any other `account` (see [Account identity](#account-identity)). CSV: required. |
 | `bank_id` | *(the PDF's BIC)* | BANKID. PDF: the BIC printed on the statement. CSV: required. |
 | `exclude_internal_pocket_transfers` | `false` | Drop rows whose Description matches `(To\|From) <CCY> <pocket name>` (transfers between an account and one of its own savings pockets). See [Multi-account exports](#multi-account-exports) for when to enable this. |
+| `period_start`, `period_end` | *(unset)* | The statement period as `YYYY-MM-DD`, both or neither; PDF only. Needed for a summary-only statement, which prints no period (see [Caveats](#caveats)). On a statement with transactions they are only checked against the printed period, and refused where the plugin does not read it (savings statements). |
 
 Sub-account selection (`account = Alice`) returns all of that person's
 transactions across their current account, pockets, and savings sections.

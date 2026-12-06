@@ -13,6 +13,12 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime
+
+from ofxstatement.exceptions import ParseError
 from ofxstatement.parser import AbstractStatementParser
 from ofxstatement.plugin import Plugin
 
@@ -44,6 +50,11 @@ class RevolutPlugin(Plugin):
             self.settings.get("exclude_internal_pocket_transfers", "false")
         )
 
+        # The statement period, for PDF statements that do not print one: a
+        # summary-only statement (no transactions in its period) shows only
+        # the date it was generated. Both settings or neither.
+        period = _period(self.settings)
+
         if filename.lower().endswith(".pdf"):
             return RevolutPDFParser(
                 filename,
@@ -52,6 +63,13 @@ class RevolutPlugin(Plugin):
                 account_id,
                 exclude_internal_pocket_transfers=exclude_internal_pocket_transfers,
                 bank_id=bank_id,
+                period=period,
+            )
+        if period is not None:
+            raise ParseError(
+                0,
+                "period_start and period_end apply to PDF statements only; "
+                "a CSV export's period is its rows'",
             )
         return RevolutCSVParser(
             filename,
@@ -61,6 +79,28 @@ class RevolutPlugin(Plugin):
             exclude_internal_pocket_transfers=exclude_internal_pocket_transfers,
             bank_id=bank_id,
         )
+
+
+def _period(settings: Mapping[str, str]) -> tuple[datetime, datetime] | None:
+    """The configured statement period (``period_start``, ``period_end``)."""
+    start = settings.get("period_start", "").strip()
+    end = settings.get("period_end", "").strip()
+    if not start and not end:
+        return None
+    if not start or not end:
+        raise ParseError(0, "set both period_start and period_end, or neither")
+    try:
+        first = datetime.strptime(start, "%Y-%m-%d")
+        last = datetime.strptime(end, "%Y-%m-%d")
+    except ValueError:
+        raise ParseError(
+            0,
+            f"period_start and period_end must be dates as YYYY-MM-DD, "
+            f"not {start!r} and {end!r}",
+        ) from None
+    if last < first:
+        raise ParseError(0, f"period_end {end} is before period_start {start}")
+    return first, last
 
 
 def _to_bool(value: object) -> bool:

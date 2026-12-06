@@ -11,6 +11,7 @@ from typing import Optional
 import pytest
 from fpdf import FPDF
 from ofxstatement.exceptions import ParseError
+from ofxstatement.ofx import OfxWriter
 from ofxstatement.statement import Statement
 from ofxstatement.ui import UI
 
@@ -3205,6 +3206,44 @@ class TestSummaryOnlyPDF:
         assert stmt.lines == []
         assert stmt.end_balance == Decimal("1250.00")
 
+    def test_without_a_configured_period_names_the_settings(self) -> None:
+        path = _make_summary_only_pdf(
+            [("Account (Current Account)", "€12.50", "€0.00", "€0.00", "€12.50")]
+        )
+        try:
+            with pytest.raises(
+                RevolutNoTransactionsError, match="period_start and period_end"
+            ):
+                RevolutPlugin(UI(), {}).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+
+    def test_converts_with_a_configured_period(self) -> None:
+        path = _make_summary_only_pdf(
+            [("Account (Current Account)", "€12.50", "€0.00", "€0.00", "€12.50")]
+        )
+        settings = {"period_start": "2030-01-01", "period_end": "2030-01-31"}
+        try:
+            stmt = RevolutPlugin(UI(), settings).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert stmt.lines == []
+        assert (stmt.start_date, stmt.end_date) == (
+            datetime(2030, 1, 1),
+            datetime(2030, 1, 31),
+        )
+        assert (stmt.start_balance, stmt.end_balance) == (
+            Decimal("12.50"),
+            Decimal("12.50"),
+        )
+        # ofxstatement (>= 0.9.4) writes it: the account, its balance and
+        # an empty transaction list for the period.
+        ofx = OfxWriter(stmt).toxml()
+        assert "<STMTTRN>" not in ofx
+        assert "<DTSTART>20300101" in ofx and "<DTEND>20300131" in ofx
+        assert "<BALAMT>12.50</BALAMT>" in ofx
+        assert f"<ACCTID>{stmt.account_id}</ACCTID>" in ofx
+
     def test_money_moved_without_a_table_fails(self) -> None:
         """Money in or out with no table means transactions were missed."""
         path = _make_summary_only_pdf(
@@ -3219,6 +3258,65 @@ class TestSummaryOnlyPDF:
                 parser.parse()
         finally:
             os.unlink(path)
+
+
+class TestConfiguredPeriod:
+    @pytest.mark.parametrize(
+        ("settings", "message"),
+        [
+            ({"period_start": "2030-01-01"}, "both period_start and period_end"),
+            ({"period_end": "2030-01-31"}, "both period_start and period_end"),
+            (
+                {"period_start": "01.01.2030", "period_end": "31.01.2030"},
+                "YYYY-MM-DD",
+            ),
+            (
+                {"period_start": "2030-02-01", "period_end": "2030-01-31"},
+                "before period_start",
+            ),
+        ],
+    )
+    def test_invalid_settings_fail(
+        self, settings: dict[str, str], message: str
+    ) -> None:
+        with pytest.raises(ParseError, match=message):
+            RevolutPlugin(UI(), settings).get_parser("statement.pdf")
+
+    def test_csv_exports_do_not_take_a_period(self) -> None:
+        settings = {"period_start": "2030-01-01", "period_end": "2030-01-31"}
+        with pytest.raises(ParseError, match="PDF statements only"):
+            RevolutPlugin(UI(), settings).get_parser("statement.csv")
+
+    def _pdf(self) -> str:
+        return _make_pdf(
+            [
+                ("Mar 5, 2025", "First txn", "€10.00", None, "€990.00"),
+                ("Mar 20, 2025", "Last txn", "€5.00", None, "€985.00"),
+            ],
+            date_range=("March 1, 2025", "March 31, 2025"),
+        )
+
+    def test_a_printed_period_must_match_the_configured_one(self) -> None:
+        path = self._pdf()
+        settings = {"period_start": "2025-03-01", "period_end": "2025-03-30"}
+        try:
+            with pytest.raises(ParseError, match="prints the period"):
+                RevolutPlugin(UI(), settings).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+
+    def test_a_matching_configured_period_is_accepted(self) -> None:
+        path = self._pdf()
+        settings = {"period_start": "2025-03-01", "period_end": "2025-03-31"}
+        try:
+            stmt = RevolutPlugin(UI(), settings).get_parser(path).parse()
+        finally:
+            os.unlink(path)
+        assert (stmt.start_date, stmt.end_date) == (
+            datetime(2025, 3, 1),
+            datetime(2025, 3, 31),
+        )
+        assert len(stmt.lines) == 2
 
 
 _SAVINGS_PAGE1: list[_SavingsRow] = [
@@ -3570,5 +3668,21 @@ def test_summary_rows_outside_the_balance_summary_are_ignored() -> None:
         parser = RevolutPlugin(UI(), {}).get_parser(path)
         with pytest.raises(RevolutPDFFormatError, match="layout may have changed"):
             parser.parse()
+    finally:
+        os.unlink(path)
+
+
+def test_configured_period_is_refused_where_the_printed_one_is_not_read() -> None:
+    """A savings statement's period is not read: no unchecked period."""
+    path = _make_savings_pdf([_SAVINGS_PAGE1, _SAVINGS_PAGE2])
+    settings = {
+        "account_id": "SAVINGS-1",
+        "bank_id": "TESTDE2X",
+        "period_start": "2030-01-01",
+        "period_end": "2030-01-31",
+    }
+    try:
+        with pytest.raises(ParseError, match="for summary-only statements"):
+            RevolutPlugin(UI(), settings).get_parser(path).parse()
     finally:
         os.unlink(path)

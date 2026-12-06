@@ -23,7 +23,7 @@ classifiers = [
 ]
 keywords = ["ofx", "banking", "statement", "plugin", "ofxstatement", "revolut"]
 dependencies = [
-  "ofxstatement",
+  "ofxstatement>=0.9.4",
   "pdfplumber",
 ]
 
